@@ -1,0 +1,26 @@
+[package]
+name = "nonodup"
+version = "0.1.0"
+edition = "2021"
+description = "Series-aware visual duplicate image finder with safe <target>_trash quarantine and TUI preview"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+image = "0.25"
+indicatif = "0.18"
+kamadak-exif = "0.6"
+owo-colors = "4"
+ratatui = "0.29"
+ratatui-image = { version = "8", default-features = false, features = ["crossterm", "image-defaults"] }
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

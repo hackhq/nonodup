@@ -15,7 +15,7 @@ use crate::cluster::cluster_duplicates;
 use crate::exif::{apply_exif_orientation, read_exif_info};
 use crate::hasher::compute_visual_hash;
 use crate::model::{
-    MediaItem, MediaKind, ScanEvent, ScanPhase, ScanResult, ScanWarning,
+    MediaItem, MediaKind, ScanEvent, ScanPhase, ScanResult, ScanWarning, VisualHash,
 };
 use crate::series::score_groups;
 
@@ -28,6 +28,7 @@ pub struct ScanConfig {
     pub target_dir: PathBuf,
     pub trash_dir: PathBuf,
     pub threshold: u32,
+    pub exact_only: bool,
     pub min_size: u64,
     pub threads: Option<usize>,
 }
@@ -153,7 +154,7 @@ pub fn run_scan(
                     .to_path_buf();
                 let rel_str = rel_path.to_string_lossy().to_string();
 
-                match process_single_image(id, path, &rel_path, *size_bytes) {
+                match process_single_image(id, path, &rel_path, *size_bytes, config.exact_only) {
                     Ok(item) => {
                         let done = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
                         emit(ScanEvent::Hashed {
@@ -213,7 +214,7 @@ pub fn run_scan(
     let total_processed = items.len();
 
     emit(ScanEvent::PhaseChanged(ScanPhase::Clustering));
-    let mut groups = cluster_duplicates(&items, config.threshold);
+    let mut groups = cluster_duplicates(&items, config.threshold, config.exact_only);
 
     emit(ScanEvent::PhaseChanged(ScanPhase::Scoring));
     score_groups(&items, &mut groups);
@@ -239,6 +240,7 @@ fn process_single_image(
     path: &Path,
     rel_path: &Path,
     size_bytes: u64,
+    exact_only: bool,
 ) -> Result<MediaItem> {
     let blake3 = hash_file_blake3(path)?;
     let exif_info = read_exif_info(path);
@@ -247,14 +249,27 @@ fn process_single_image(
         .with_context(|| format!("Failed to open image {}", path.display()))?
         .with_guessed_format()
         .with_context(|| format!("Failed to detect format {}", path.display()))?;
-    let decoded = reader
-        .decode()
-        .with_context(|| format!("Failed to decode image {}", path.display()))?;
-    let oriented = apply_exif_orientation(decoded, exif_info.orientation);
 
-    let width = oriented.width();
-    let height = oriented.height();
-    let visual_hash = compute_visual_hash(&oriented);
+    let (width, height, visual_hash) = if exact_only {
+        let (w, h) = reader
+            .into_dimensions()
+            .with_context(|| format!("Failed to read dimensions {}", path.display()))?;
+        let (w, h) = if (5..=8).contains(&exif_info.orientation) {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        (w, h, VisualHash { phash: 0, dhash: 0 })
+    } else {
+        let decoded = reader
+            .decode()
+            .with_context(|| format!("Failed to decode image {}", path.display()))?;
+        let oriented = apply_exif_orientation(decoded, exif_info.orientation);
+        let w = oriented.width();
+        let h = oriented.height();
+        let vh = compute_visual_hash(&oriented);
+        (w, h, vh)
+    };
 
     let mtime = std::fs::metadata(path)
         .ok()

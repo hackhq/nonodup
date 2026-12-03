@@ -22,6 +22,7 @@ fn main() -> Result<()> {
                 target_dir: args.path,
                 trash_dir,
                 threshold: args.threshold,
+                exact_only: args.exact,
                 min_size: args.min_size,
                 threads: args.threads,
             };

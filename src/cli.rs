@@ -27,9 +27,13 @@ pub struct ScanArgs {
     /// Target directory to scan for duplicate images
     pub path: PathBuf,
 
-    /// Maximum perceptual hash Hamming distance (0..=64) to consider images visually similar
-    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(0..=64))]
+    /// Maximum perceptual hash Hamming distance (0..=64); 0 = 100% visual pHash match (default), higher values allow looser matches (e.g., 2-6 for recompressed/resized photos)
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=64))]
     pub threshold: u32,
+
+    /// Only match byte-for-byte identical files using BLAKE3 (skips perceptual hashing; much faster)
+    #[arg(long)]
+    pub exact: bool,
 
     /// Custom trash directory (defaults to <target>_trash next to the target directory)
     #[arg(long)]
@@ -102,5 +106,25 @@ mod tests {
         let with_slash = PathBuf::from(format!("{}/", photos.display()));
         let resolved = resolve_default_trash_dir(&with_slash).unwrap();
         assert_eq!(resolved, tmp.path().canonicalize().unwrap().join("Photos_trash"));
+    }
+
+    #[test]
+    fn default_threshold_is_zero_and_exact_flag_parses() {
+        let cli_default = Cli::parse_from(["nonodup", "scan", "."]);
+        match cli_default.command {
+            Command::Scan(args) => {
+                assert_eq!(args.threshold, 0);
+                assert!(!args.exact);
+            }
+            _ => panic!("expected scan command"),
+        }
+
+        let cli_exact = Cli::parse_from(["nonodup", "scan", ".", "--exact"]);
+        match cli_exact.command {
+            Command::Scan(args) => {
+                assert!(args.exact);
+            }
+            _ => panic!("expected scan command"),
+        }
     }
 }

@@ -98,6 +98,7 @@ fn series_first_keeps_sequence_file_and_trashes_copy_and_resizes() {
         target_dir: photos.clone(),
         trash_dir: trash_dir.clone(),
         threshold: 8,
+        exact_only: false,
         min_size: 100,
         threads: Some(2),
     };
@@ -136,4 +137,64 @@ fn series_first_keeps_sequence_file_and_trashes_copy_and_resizes() {
     assert!(copy_file.exists());
     assert!(resized_file.exists());
     assert!(!trash_dir.exists());
+}
+
+#[test]
+fn exact_only_groups_identical_bytes_and_skips_resized_copy() {
+    let tmp = TempDir::new().unwrap();
+    let photos = tmp.path().join("Photos");
+    fs::create_dir(&photos).unwrap();
+
+    let neighbor_a = make_textured_image(320, 240, 1);
+    save_png(&photos.join("trip/IMG_1041.png"), &neighbor_a);
+
+    let target_img = make_textured_image(400, 300, 0);
+    let resized_img = target_img.resize_exact(200, 150, FilterType::Lanczos3);
+
+    let series_file = photos.join("trip/IMG_1042.png");
+    let copy_file = photos.join("Downloads/IMG_1042 (1).png");
+    let resized_file = photos.join("LINE/received_998123.jpg");
+
+    save_png(&series_file, &target_img);
+    // Copy exact bytes of series_file
+    if let Some(parent) = copy_file.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::copy(&series_file, &copy_file).unwrap();
+
+    if let Some(parent) = resized_file.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    resized_img.save(&resized_file).unwrap();
+
+    let trash_dir = resolve_default_trash_dir(&photos).unwrap();
+    let cfg = ScanConfig {
+        target_dir: photos.clone(),
+        trash_dir,
+        threshold: 0,
+        exact_only: true,
+        min_size: 100,
+        threads: Some(2),
+    };
+
+    let result = run_scan(&cfg, Arc::new(AtomicBool::new(false)), None).unwrap();
+    assert_eq!(result.total_discovered, 4);
+    assert_eq!(result.groups.len(), 1);
+
+    let group = &result.groups[0];
+    assert_eq!(group.members.len(), 2);
+
+    let kept = group
+        .members
+        .iter()
+        .find(|m| m.action == Action::Keep)
+        .unwrap();
+    let trashed = group
+        .members
+        .iter()
+        .find(|m| m.action == Action::Trash)
+        .unwrap();
+
+    assert_eq!(kept.item.rel_path, Path::new("trip/IMG_1042.png"));
+    assert_eq!(trashed.item.rel_path, Path::new("Downloads/IMG_1042 (1).png"));
 }

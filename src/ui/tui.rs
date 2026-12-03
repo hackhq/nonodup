@@ -477,6 +477,7 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
         .margin(1)
         .split(area);
 
+    let exact_badge = if app.config.exact_only { " [EXACT]" } else { "" };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             " nonodup ",
@@ -492,7 +493,7 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
         ),
         Span::styled("  →  Trash: ", Style::default().fg(theme::TEXT_MUTED)),
         Span::styled(
-            app.config.trash_dir.display().to_string(),
+            format!("{}{exact_badge}", app.config.trash_dir.display()),
             Style::default().fg(theme::ACCENT_ORCHID),
         ),
     ]))
@@ -597,6 +598,7 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
     let processed = result.map(|r| r.total_processed).unwrap_or(0);
     let elapsed = result.map(|r| r.elapsed_secs).unwrap_or(0.0);
     let dry_badge = if app.dry_run { " [DRY-RUN]" } else { "" };
+    let exact_badge = if app.config.exact_only { " [EXACT]" } else { "" };
 
     let top = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -616,7 +618,7 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
             Style::default().fg(theme::TEXT),
         ),
         Span::styled(
-            format!("{}{dry_badge}", app.config.trash_dir.display()),
+            format!("{}{exact_badge}{dry_badge}", app.config.trash_dir.display()),
             Style::default().fg(theme::ACCENT_ORCHID),
         ),
     ]))

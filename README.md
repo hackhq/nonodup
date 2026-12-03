@@ -1,48 +1,211 @@
+<div align="center">
+
 # nonodup
 
-Series-aware visual duplicate image finder written in Rust.
+**Series-aware visual duplicate image finder written in Rust — keep your photo albums intact, quarantine duplicates to `<target>_trash/`, and review side-by-side in your terminal.**
 
-`nonodup` detects both exact (`BLAKE3`) and visually similar (`pHash` + `dHash`) duplicate images, then uses **Series-First Scoring** to keep photos belonging to an existing numbered sequence or EXIF time cluster while moving lower-priority duplicates safely to `<target>_trash/` (never permanently deleting on first pass).
+![Rust](https://img.shields.io/badge/Rust-1.80%2B-A855F7?style=flat-square&logo=rust&logoColor=white)
+![Interface](https://img.shields.io/badge/UI-TUI%20%2B%20CLI-E879F9?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-6B469B?style=flat-square)
 
-## Features
+</div>
 
-- **Exact + Visual Matching**: Fast `BLAKE3` exact deduplication plus 64-bit DCT `pHash` & `dHash` indexed via a BK-Tree.
-- **Series-First Scoring**:
-  - Protects photos that sit inside a filename sequence (e.g. `IMG_1041.jpg`, `IMG_1042.jpg`, `IMG_1043.jpg`) or EXIF time cluster.
-  - Penalizes copy suffixes (`(1)`, `-copy`, `-edited`), chat/app names (`received_*`, `IMG-*-WA*`), and temp/download folders.
-  - Uses resolution, format tier, compression density, and EXIF presence as secondary quality signals.
-- **Safe Quarantine (`<target>_trash/`) + Undo**: Preserves relative paths and writes `manifest.json` so any move can be restored with `nonodup undo`.
-- **Two Modes**:
-  - **Interactive TUI** (default): Live scan dashboard with progress gauge & throughput sparkline, followed by side-by-side terminal image preview (`ratatui-image`) before moving files.
-  - **Rich CLI (`--cli`)**: Styled progress bars (`indicatif`) and colorized group table.
+---
+
+## Why `nonodup`?
+
+Most duplicate finders only compare file hashes or resolution, which often breaks numbered photo albums (`IMG_1041`, `IMG_1042`, `IMG_1043`) by keeping a stray copy in `Downloads/` instead of the original inside your trip folder.
+
+**`nonodup` is built around two core ideas:**
+
+1. **Series-First Scoring** — Scans *all* photos in your folder tree so neighboring sequence files (`IMG_1041` & `IMG_1043`) and EXIF time clusters protect `IMG_1042` from being marked as a duplicate.
+2. **Safe `<target>_trash/` Quarantine + 1-Command Undo** — Never deletes permanently on first pass. Moved files keep their original directory hierarchy inside a sibling `<target>_trash/` folder alongside a `manifest.json` so you can inspect or restore everything anytime with `nonodup undo`.
+
+---
+
+## Key Features
+
+- **Visual 100% Default (`--threshold 0`) + Exact Mode (`--exact`)**
+  - Default mode combines **BLAKE3** exact hashing with **64-bit DCT `pHash` + `dHash`** indexed in a **BK-Tree** — catching identical files, re-saved formats (`PNG` ↔ `JPEG`), and exact visual matches without mixing up burst shots.
+  - Want looser matching for resized/recompressed images? Raise `--threshold 2..8`.
+  - Want pure byte-for-byte speed? Pass `--exact` to skip full pixel decoding and match via `BLAKE3` only.
+- **Amethyst Dusk Interactive TUI**
+  - **Live Scan Dashboard:** Progress gauge, real-time throughput sparkline (`img/s`), peak speed, and dynamic recent-files feed.
+  - **Side-by-Side Terminal Image Preview:** Compare the primary `[KEEP]` photo against each candidate directly inside the terminal (`Kitty`, `Ghostty`, `WezTerm`, `iTerm2`, `Sixel`, with automatic Unicode halfblocks fallback).
+- **Rich CLI Mode (`--cli`)** — Styled `indicatif` progress bars and colorized group summaries for headless runs or quick piping.
+- **EXIF-Aware** — Reads `DateTimeOriginal` and normalizes `Orientation` tags before visual hashing and previewing.
+
+---
+
+## Preview
+
+### Interactive TUI — Scan Dashboard & Side-by-Side Review
+
+```text
+╭─ Scan Dashboard ─────────────────────────────────────────────────────────────╮
+│  nonodup   Scanning ./Photos  →  Trash: ./Photos_trash                       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Phase 2/4: Hashing & EXIF ──────────────────────────────────────────────────╮
+│██████████████████████████████████████░░░░░░  78.4% (3,356/4,280) · 485 img/s │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Throughput (img/s) · Peak: 520 · Warnings: 0 ───────────────────────────────╮
+│▁▂▄▆▇██▇█▆▇██▇▆▇██▇█▆▅▆▇██▇█▇▆▇██▇█▆▇██▇█▇▆▇██▇█▆▇██▇█▇▆▇██▇█▆▅▆▇██▇█▇▆▇██▇█▆│
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+╭─ Groups (18) ──────────────┬─────────────────────────────────────────────────╮
+│ ▶ #1 IMG_1042 (3f · 100%)  │  ✓ KEEP · IMG_1042.png    ✗ TRASH · IMG_1042(1) │
+│   #2 DSC08812 (2f · 100%)  │  [ Side-by-side image     [ Side-by-side image  │
+│   #3 PXL_2025 (2f ·  96%)  │    preview in terminal ]    preview in terminal]│
+│                            ├─────────────────────────────────────────────────┤
+│                            │ KEEP   112  trip/IMG_1042.png   Series 1041..43 │
+│                            │ TRASH  -25  Downloads/IMG_1042 (1).png  Copy    │
+╰────────────────────────────┴─────────────────────────────────────────────────╯
+```
+
+### Rich CLI Mode (`--cli`)
+
+```text
+Group #1 (Visual match 100% (pHash Δ≤0))
+  [KEEP]  trip/IMG_1042.png                      4032×3024 · 4.2 MB · score 112 · Series 1041..1043, EXIF cluster (24 nearby)
+  [MOVE]  Downloads/IMG_1042 (1).png             4032×3024 · 4.2 MB · score -25 · Copy filename, Temp/chat folder
+```
+
+---
+
+## How Series-First Scoring Works
+
+Every duplicate group is ranked using the full folder context (including non-duplicate neighbors):
+
+| Signal | What it checks | Weight |
+| --- | --- | --- |
+| **Series Continuity** | Sequential neighbors (`n-1` / `n+1`, `±5`) & shared filename prefix in the same folder | **Highest** (`+25` to `+80`) |
+| **Temporal Clustering** | EXIF `DateTimeOriginal` within `±30 min` of nearby photos or same-day album | **High** (`+12` to `+42`) |
+| **Copy & Clutter Penalties** | `(1)`, `-copy`, `-edited`, chat/app names (`received_*`, `IMG-*-WA*`), `Downloads/` / `LINE/` / `temp/` | **Penalty** (`-15` to `-70`) |
+| **Image Quality** | Relative resolution, lossless format tier (`TIFF`/`PNG` > `WebP` > `JPEG` > `GIF`), byte density, EXIF | **Secondary** (`0` to `+40`) |
+| **Tie-breaker** | Older timestamp and shallower folder depth | **Up to `+5`** |
+
+The highest-scoring file in each group is marked **`KEEP`**; all others are marked **`TRASH`** (fully toggleable in the TUI before moving).
+
+---
+
+## Installation
+
+Requires **Rust 1.80+** (`cargo` / `rustc`).
+
+### Install from source
+
+```bash
+git clone https://github.com/hackhq/nonodup.git
+cd nonodup
+cargo install --path .
+```
+
+### Or build a standalone release binary
+
+```bash
+cargo build --release
+# Binary is at ./target/release/nonodup
+```
+
+---
 
 ## Usage
 
+### Common Recipes
+
 ```bash
-# Interactive TUI scan & review (moves selected duplicates to ./Photos_trash/)
+# 1. Interactive TUI scan (Visual 100% default -> moves selected files to ./Photos_trash/)
 nonodup scan ./Photos
 
-# Dry-run without moving any files
+# 2. Preview matches safely without moving anything
 nonodup scan ./Photos --dry-run
 
-# Rich CLI mode with automatic confirmation
+# 3. Fast byte-for-byte exact deduplication (skips pixel decoding)
+nonodup scan ./Photos --exact
+
+# 4. Also catch resized or recompressed copies (allow small pHash distance)
+nonodup scan ./Photos --threshold 4
+
+# 5. Rich CLI output with auto-confirm (great for scripts)
 nonodup scan ./Photos --cli --yes
 
-# Adjust visual similarity sensitivity (default: 8, lower = stricter)
-nonodup scan ./Photos --threshold 6
-
-# Restore moved files back to their original locations
+# 6. Restore all quarantined files back to their original paths
 nonodup undo ./Photos_trash
 ```
 
-## TUI Review Keybindings
+### Threshold Guide
+
+| Setting | Behavior | Best for |
+| --- | --- | --- |
+| `--threshold 0` *(default)* | **100% visual pHash match** + exact BLAKE3 | Keeping series/burst shots separate while catching exact visual matches |
+| `--threshold 2` – `4` | Strict visual similarity (94%–97%) | Catching resized or re-saved JPEG/PNG/WebP copies |
+| `--threshold 6` – `8` | Moderate visual similarity (87%–91%) | Heavily compressed chat/social-media copies (review in TUI first!) |
+| `--exact` | **Byte-for-byte BLAKE3 only** | Fastest possible scan of large archives for exact file copies |
+
+---
+
+## CLI Reference
+
+### `nonodup scan <PATH>`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--threshold <0..=64>` | `0` | Max pHash Hamming distance (`0` = 100% visual match) |
+| `--exact` | `false` | Match byte-for-byte identical files via BLAKE3 only (skips perceptual hashing) |
+| `--trash-dir <PATH>` | `<target>_trash` | Custom quarantine directory (default sits beside `<PATH>`) |
+| `--cli` | `false` | Use rich CLI progress bars & summary instead of the TUI |
+| `--dry-run` | `false` | Inspect groups and scores without moving any files |
+| `-y, --yes` | `false` | Skip confirmation prompt in `--cli` mode |
+| `--min-size <BYTES>` | `1024` | Ignore image files smaller than this size |
+| `--threads <N>` | Auto | Number of Rayon worker threads |
+
+### `nonodup undo <TRASH_DIR>`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dry-run` | `false` | Preview which files would be restored without moving them |
+
+---
+
+## TUI Keybindings
 
 | Key | Action |
 | --- | --- |
 | `↑` / `↓` or `j` / `k` | Switch duplicate group |
-| `←` / `→` or `h` / `l` / `Tab` | Select file inside group |
+| `←` / `→` or `h` / `l` / `Tab` | Select file inside current group |
 | `Space` | Toggle `KEEP` / `TRASH` for selected file |
-| `a` | Reset group to Series-First recommendation |
+| `a` | Reset current group to Series-First recommendations |
 | `s` | Mark all files in current group as `KEEP` |
-| `Enter` | Open confirmation prompt to move to `<target>_trash/` |
-| `q` / `Esc` | Quit without moving |
+| `Enter` | Open confirmation modal to move marked files to `<target>_trash/` |
+| `q` / `Esc` | Quit without moving files |
+
+> **Terminal Image Previews:** Powered by [`ratatui-image`](https://github.com/benjajaja/ratatui-image). Works natively in **Kitty**, **Ghostty**, **WezTerm**, **iTerm2**, and **Sixel** terminals, and automatically falls back to crisp Unicode halfblocks elsewhere.
+
+---
+
+## Safe Quarantine & Undo Structure
+
+When moving duplicates from `./Photos`, `nonodup` creates `./Photos_trash/` beside it:
+
+```text
+./Photos_trash/
+├── manifest.json
+├── Downloads/
+│   └── IMG_1042 (1).png
+└── LINE/
+    └── received_998123.jpg
+```
+
+Running `nonodup undo ./Photos_trash` reads `manifest.json`, restores files back to their exact original paths (never overwriting if a file already exists there), and cleans up empty directories. Multiple scan runs append safely to the same `manifest.json`.
+
+---
+
+## Supported Image Formats
+
+`JPEG` · `PNG` · `WebP` · `GIF` · `BMP` · `TIFF`
+
+## Roadmap
+
+- [ ] **Video Visual Fingerprinting** — Multi-frame sampling + duration comparison via `ffmpeg` / `ffprobe`
+- [ ] **Persistent Hash Cache** — Skip re-hashing unchanged files across repeat scans
+- [ ] **HEIC / RAW Support** — Decode Apple HEIC and camera RAW formats

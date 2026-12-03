@@ -122,7 +122,11 @@ fn aspect_ratio_compatible(a: &MediaItem, b: &MediaItem) -> bool {
     ratio <= 1.25
 }
 
-pub fn cluster_duplicates(items: &[MediaItem], threshold: u32) -> Vec<DuplicateGroup> {
+pub fn cluster_duplicates(
+    items: &[MediaItem],
+    threshold: u32,
+    exact_only: bool,
+) -> Vec<DuplicateGroup> {
     if items.len() < 2 {
         return Vec::new();
     }
@@ -146,32 +150,34 @@ pub fn cluster_duplicates(items: &[MediaItem], threshold: u32) -> Vec<DuplicateG
     reps.sort_unstable();
 
     // 2. Visual matching across exact-bucket representatives using BK-Tree on pHash
-    //    guarded by aspect-ratio and dHash distance.
-    let mut bktree = BkTree::new();
-    for &rep in &reps {
-        bktree.insert(rep, items[rep].visual_hash.phash);
-    }
+    //    guarded by aspect-ratio and dHash distance (skipped in --exact mode).
+    if !exact_only {
+        let mut bktree = BkTree::new();
+        for &rep in &reps {
+            bktree.insert(rep, items[rep].visual_hash.phash);
+        }
 
-    let dhash_limit = threshold.saturating_mul(2).saturating_add(6);
-    let mut matches = Vec::new();
+        let dhash_limit = threshold.saturating_mul(2).saturating_add(6);
+        let mut matches = Vec::new();
 
-    for &rep in &reps {
-        let item_a = &items[rep];
-        matches.clear();
-        bktree.query(item_a.visual_hash.phash, threshold, &mut matches);
+        for &rep in &reps {
+            let item_a = &items[rep];
+            matches.clear();
+            bktree.query(item_a.visual_hash.phash, threshold, &mut matches);
 
-        for &(other_rep, _phash_dist) in &matches {
-            if other_rep <= rep {
-                continue;
-            }
-            let item_b = &items[other_rep];
-            if !aspect_ratio_compatible(item_a, item_b) {
-                continue;
-            }
-            let dhash_dist =
-                hamming_distance(item_a.visual_hash.dhash, item_b.visual_hash.dhash);
-            if dhash_dist <= dhash_limit {
-                dsu.union(rep, other_rep);
+            for &(other_rep, _phash_dist) in &matches {
+                if other_rep <= rep {
+                    continue;
+                }
+                let item_b = &items[other_rep];
+                if !aspect_ratio_compatible(item_a, item_b) {
+                    continue;
+                }
+                let dhash_dist =
+                    hamming_distance(item_a.visual_hash.dhash, item_b.visual_hash.dhash);
+                if dhash_dist <= dhash_limit {
+                    dsu.union(rep, other_rep);
+                }
             }
         }
     }

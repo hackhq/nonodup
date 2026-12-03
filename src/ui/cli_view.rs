@@ -28,13 +28,13 @@ pub fn run_cli_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
 
     println!(
         "{} {}",
-        "nonodup".bold().cyan(),
+        "nonodup".bold().purple(),
         format!("scanning {}", config.target_dir.display()).dimmed()
     );
 
     let discover_pb = ProgressBar::new_spinner();
     discover_pb.set_style(
-        ProgressStyle::with_template("  {spinner:.cyan} {msg}")
+        ProgressStyle::with_template("  {spinner:.magenta} {msg}")
             .unwrap()
             .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"]),
     );
@@ -55,7 +55,7 @@ pub fn run_cli_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
                 let pb = ProgressBar::new(count as u64);
                 pb.set_style(
                     ProgressStyle::with_template(
-                        "  [{bar:32.cyan/blue}] {pos}/{len} ({per_sec} · ETA {eta}) {msg}",
+                        "  [{bar:32.magenta/black}] {pos}/{len} ({per_sec} · ETA {eta}) {msg}",
                     )
                     .unwrap()
                     .progress_chars("█▓░"),
@@ -154,12 +154,12 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
 
     println!(
         "  Found {} duplicate groups · {} files to move ({}) in {:.2}s",
-        result.groups.len().to_string().bold().cyan(),
+        result.groups.len().to_string().bold().purple(),
         total_trash_files.to_string().bold().yellow(),
         format_bytes(total_reclaimable).bold().green(),
         result.elapsed_secs
     );
-    println!("  Trash destination: {}", result.trash_dir.display().cyan());
+    println!("  Trash destination: {}", result.trash_dir.display().magenta());
     println!(
         "{}",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".dimmed()
@@ -204,7 +204,7 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
     if dry_run {
         println!(
             "{} Dry-run mode: no files were moved. Re-run without --dry-run to move {} files to {}",
-            "ℹ".cyan().bold(),
+            "ℹ".magenta().bold(),
             total_trash_files,
             result.trash_dir.display()
         );
@@ -241,7 +241,7 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
     );
     println!(
         "  To restore: {}",
-        format!("nonodup undo \"{}\"", report.trash_dir.display()).cyan()
+        format!("nonodup undo \"{}\"", report.trash_dir.display()).magenta()
     );
     for skip in &report.skipped {
         println!("  {} {skip}", "!".yellow());

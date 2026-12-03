@@ -18,8 +18,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Sparkline,
-    Table, Wrap,
+    Block, BorderType, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row,
+    Sparkline, Table, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use ratatui_image::picker::Picker;
@@ -33,6 +33,34 @@ use crate::model::{
 use crate::scanner::{run_scan, ScanConfig};
 use crate::trash::{move_to_trash, MoveReport};
 use crate::ui::cli_view;
+
+mod theme {
+    use ratatui::style::Color;
+
+    pub const PRIMARY: Color = Color::Rgb(168, 85, 247); // #A855F7 Amethyst
+    pub const PRIMARY_LIGHT: Color = Color::Rgb(216, 180, 254); // #D8B4FE Soft Lavender
+    pub const ACCENT_ORCHID: Color = Color::Rgb(232, 121, 249); // #E879F9 Bright Orchid
+    pub const BORDER: Color = Color::Rgb(107, 70, 155); // #6B469B Muted Plum
+    pub const SURFACE: Color = Color::Rgb(46, 26, 71); // #2E1A47 Deep Violet
+    pub const TEXT: Color = Color::Rgb(243, 238, 255); // #F3EEFF Lavender White
+    pub const TEXT_MUTED: Color = Color::Rgb(167, 155, 194); // #A79BC2 Cool Lavender-Gray
+    pub const KEEP: Color = Color::Rgb(74, 222, 128); // #4ADE80 Mint Emerald
+    pub const TRASH: Color = Color::Rgb(251, 113, 133); // #FB7185 Rose Coral
+    pub const WARN: Color = Color::Rgb(251, 191, 36); // #FBBF24 Warm Amber
+}
+
+fn themed_block<'a>(title: impl Into<ratatui::text::Line<'a>>) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER))
+        .title_style(
+            Style::default()
+                .fg(theme::PRIMARY_LIGHT)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title(title)
+}
 
 struct TerminalGuard;
 
@@ -80,7 +108,8 @@ struct App {
     last_done_sample: usize,
     speed_history: VecDeque<u64>,
     current_speed: u64,
-    recent_files: VecDeque<String>,
+    peak_speed: u64,
+    recent_files: VecDeque<(String, bool)>,
     result: Option<ScanResult>,
     groups: Vec<DuplicateGroup>,
     selected_group: usize,
@@ -107,9 +136,10 @@ impl App {
             started_at: Instant::now(),
             last_tick: Instant::now(),
             last_done_sample: 0,
-            speed_history: VecDeque::from(vec![0; 30]),
+            speed_history: VecDeque::with_capacity(512),
             current_speed: 0,
-            recent_files: VecDeque::with_capacity(8),
+            peak_speed: 0,
+            recent_files: VecDeque::with_capacity(300),
             result: None,
             groups: Vec::new(),
             selected_group: 0,
@@ -125,12 +155,15 @@ impl App {
     fn record_speed_sample(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64();
-        if dt >= 0.4 {
+        if dt >= 0.25 {
             let delta = self.hashed_done.saturating_sub(self.last_done_sample);
             let rate = ((delta as f64) / dt).round() as u64;
             self.current_speed = rate;
+            if rate > self.peak_speed {
+                self.peak_speed = rate;
+            }
             self.speed_history.push_back(rate);
-            if self.speed_history.len() > 40 {
+            if self.speed_history.len() > 512 {
                 self.speed_history.pop_front();
             }
             self.last_done_sample = self.hashed_done;
@@ -247,12 +280,12 @@ pub fn run_tui_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
                     let line = if had_error {
                         format!("! {rel_path} ({exif_label})")
                     } else {
-                        format!("• {rel_path} ({resolution}, {exif_label})")
+                        format!("{rel_path} ({resolution}, {exif_label})")
                     };
-                    if app.recent_files.len() >= 6 {
+                    if app.recent_files.len() >= 300 {
                         app.recent_files.pop_front();
                     }
-                    app.recent_files.push_back(line);
+                    app.recent_files.push_back((line, had_error));
                 }
                 ScanEvent::Finished(res) => {
                     app.groups = res.groups.clone();
@@ -448,22 +481,22 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
         Span::styled(
             " nonodup ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme::TEXT)
+                .bg(theme::PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  Scanning "),
+        Span::styled("  Scanning ", Style::default().fg(theme::TEXT_MUTED)),
         Span::styled(
             app.config.target_dir.display().to_string(),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme::WARN),
         ),
-        Span::raw("  →  Trash: "),
+        Span::styled("  →  Trash: ", Style::default().fg(theme::TEXT_MUTED)),
         Span::styled(
             app.config.trash_dir.display().to_string(),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(theme::ACCENT_ORCHID),
         ),
     ]))
-    .block(Block::default().borders(Borders::ALL).title(" Scan Dashboard "));
+    .block(themed_block(" Scan Dashboard "));
     f.render_widget(header, chunks[0]);
 
     let ratio = if app.discovered > 0 {
@@ -480,50 +513,72 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
     };
 
     let gauge = Gauge::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {} ", app.phase.label())),
-        )
-        .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
+        .block(themed_block(format!(" {} ", app.phase.label())))
+        .gauge_style(Style::default().fg(theme::PRIMARY).bg(theme::SURFACE))
         .ratio(ratio)
-        .label(format!(
-            "{:.1}%  ({}/{})  ·  {} img/s  ·  Elapsed {:02}:{:02}  ·  ETA {}",
-            ratio * 100.0,
-            app.hashed_done,
-            app.discovered,
-            app.current_speed,
-            elapsed / 60,
-            elapsed % 60,
-            eta_str
+        .label(Span::styled(
+            format!(
+                "{:.1}%  ({}/{})  ·  {} img/s  ·  Elapsed {:02}:{:02}  ·  ETA {}",
+                ratio * 100.0,
+                app.hashed_done,
+                app.discovered,
+                app.current_speed,
+                elapsed / 60,
+                elapsed % 60,
+                eta_str
+            ),
+            Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(gauge, chunks[1]);
 
-    let spark_data: Vec<u64> = app.speed_history.iter().copied().collect();
+    let spark_width = chunks[2].width.saturating_sub(2) as usize;
+    let spark_skip = app.speed_history.len().saturating_sub(spark_width);
+    let spark_data: Vec<u64> = app.speed_history.iter().skip(spark_skip).copied().collect();
     let sparkline = Sparkline::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" Throughput (img/s) · Warnings: {} ", app.error_count)),
-        )
+        .block(themed_block(format!(
+            " Throughput (img/s) · Peak: {} · Warnings: {} ",
+            app.peak_speed, app.error_count
+        )))
         .data(&spark_data)
-        .style(Style::default().fg(Color::Green));
+        .style(Style::default().fg(theme::ACCENT_ORCHID));
     f.render_widget(sparkline, chunks[2]);
 
+    let visible_rows = chunks[3].height.saturating_sub(2) as usize;
+    let skip_recent = app.recent_files.len().saturating_sub(visible_rows);
+    let shown_count = app.recent_files.len().saturating_sub(skip_recent);
     let recent_items: Vec<ListItem> = app
         .recent_files
         .iter()
-        .map(|s| ListItem::new(s.as_str()))
+        .skip(skip_recent)
+        .map(|(text, had_error)| {
+            if *had_error {
+                ListItem::new(Line::from(Span::styled(
+                    text.as_str(),
+                    Style::default().fg(theme::WARN),
+                )))
+            } else {
+                ListItem::new(Line::from(vec![
+                    Span::styled("• ", Style::default().fg(theme::PRIMARY_LIGHT)),
+                    Span::styled(text.as_str(), Style::default().fg(theme::TEXT)),
+                ]))
+            }
+        })
         .collect();
-    let recent = List::new(recent_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Recent Files "),
-    );
+    let recent = List::new(recent_items).block(themed_block(format!(
+        " Recent Files (latest {shown_count} · {} processed) ",
+        app.hashed_done
+    )));
     f.render_widget(recent, chunks[3]);
 
-    let footer = Paragraph::new(" [q] Cancel scan ")
-        .style(Style::default().fg(Color::DarkGray));
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " [q] ",
+            Style::default()
+                .fg(theme::PRIMARY_LIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("Cancel scan", Style::default().fg(theme::TEXT_MUTED)),
+    ]));
     f.render_widget(footer, chunks[4]);
 }
 
@@ -547,27 +602,34 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
         Span::styled(
             " nonodup ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme::TEXT)
+                .bg(theme::PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            "  {processed} images ({elapsed:.2}s)  ·  Groups: {}  ·  Move: {} files ({})  ·  Trash: {}{dry_badge}",
-            app.groups.len(),
-            app.total_trash_files(),
-            format_bytes(app.total_reclaimable_bytes()),
-            app.config.trash_dir.display()
-        )),
+        Span::styled(
+            format!(
+                "  {processed} images ({elapsed:.2}s)  ·  Groups: {}  ·  Move: {} files ({})  ·  Trash: ",
+                app.groups.len(),
+                app.total_trash_files(),
+                format_bytes(app.total_reclaimable_bytes()),
+            ),
+            Style::default().fg(theme::TEXT),
+        ),
+        Span::styled(
+            format!("{}{dry_badge}", app.config.trash_dir.display()),
+            Style::default().fg(theme::ACCENT_ORCHID),
+        ),
     ]))
-    .block(Block::default().borders(Borders::ALL));
+    .block(themed_block(" Review "));
     f.render_widget(top, outer[0]);
 
     if app.groups.is_empty() {
         let empty = Paragraph::new(
             "\nNo duplicate groups found!\n\nPress [q] to exit.",
         )
+        .style(Style::default().fg(theme::TEXT))
         .alignment(Alignment::Center)
-        .block(Block::default().borders(Borders::ALL).title(" Clean "));
+        .block(themed_block(" Clean "));
         f.render_widget(empty, outer[1]);
     } else {
         let body = Layout::default()
@@ -592,20 +654,16 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
                     g.similarity_pct,
                     format_bytes(g.reclaimable_bytes())
                 );
-                ListItem::new(label)
+                ListItem::new(label).style(Style::default().fg(theme::TEXT))
             })
             .collect();
 
         let group_list = List::new(list_items)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" Groups ({}) ", app.groups.len())),
-            )
+            .block(themed_block(format!(" Groups ({}) ", app.groups.len())))
             .highlight_style(
                 Style::default()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
+                    .bg(theme::PRIMARY)
+                    .fg(theme::TEXT)
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("▶ ");
@@ -625,7 +683,7 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
         .as_deref()
         .unwrap_or("[↑/↓] Group  [←/→] File  [Space] Toggle Keep/Trash  [a] Auto  [s] Keep All  [Enter] Move to Trash  [q] Quit");
     let footer = Paragraph::new(format!(" {notice}"))
-        .style(Style::default().fg(Color::Gray))
+        .style(Style::default().fg(theme::TEXT_MUTED))
         .wrap(Wrap { trim: true });
     f.render_widget(footer, outer[2]);
 }
@@ -656,7 +714,7 @@ fn draw_preview_pair(f: &mut Frame<'_>, app: &mut App, area: Rect) {
                     k.item.height,
                     format_bytes(k.item.size_bytes)
                 ),
-                Color::Green,
+                theme::KEEP,
             ),
             (
                 s.item.path.clone(),
@@ -672,8 +730,8 @@ fn draw_preview_pair(f: &mut Frame<'_>, app: &mut App, area: Rect) {
                     format_bytes(s.item.size_bytes)
                 ),
                 match s.action {
-                    Action::Keep => Color::Green,
-                    Action::Trash => Color::Red,
+                    Action::Keep => theme::KEEP,
+                    Action::Trash => theme::TRASH,
                 },
             ),
         )
@@ -693,7 +751,9 @@ fn render_cached_image(
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
+        .title_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD))
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -704,13 +764,13 @@ fn render_cached_image(
         }
         Some(Err(err)) => {
             let msg = Paragraph::new(format!("Preview unavailable:\n{err}"))
-                .style(Style::default().fg(Color::Yellow))
+                .style(Style::default().fg(theme::WARN))
                 .wrap(Wrap { trim: true });
             f.render_widget(msg, inner);
         }
         None => {
             let msg = Paragraph::new("Loading preview...")
-                .style(Style::default().fg(Color::DarkGray));
+                .style(Style::default().fg(theme::TEXT_MUTED));
             f.render_widget(msg, inner);
         }
     }
@@ -737,20 +797,20 @@ fn draw_member_table(f: &mut Frame<'_>, app: &App, area: Rect) {
             let action_cell = match m.action {
                 Action::Keep => Cell::from("KEEP").style(
                     Style::default()
-                        .fg(Color::Green)
+                        .fg(theme::KEEP)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Action::Trash => Cell::from("TRASH").style(
                     Style::default()
-                        .fg(Color::Red)
+                        .fg(theme::TRASH)
                         .add_modifier(Modifier::BOLD),
                 ),
             };
 
             let row_style = if is_sel {
-                Style::default().bg(Color::DarkGray)
+                Style::default().bg(theme::SURFACE).fg(theme::TEXT)
             } else {
-                Style::default()
+                Style::default().fg(theme::TEXT)
             };
 
             Row::new(vec![
@@ -778,13 +838,13 @@ fn draw_member_table(f: &mut Frame<'_>, app: &App, area: Rect) {
     )
     .header(
         Row::new(vec!["Action", "Score", "Path", "Dim", "Size", "Series & Quality Reasons"])
-            .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            .style(
+                Style::default()
+                    .fg(theme::PRIMARY_LIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" Group #{} · {match_label} ", group.id)),
-    );
+    .block(themed_block(format!(" Group #{} · {match_label} ", group.id)));
 
     f.render_widget(table, area);
 }
@@ -800,12 +860,15 @@ fn draw_confirm_modal(f: &mut Frame<'_>, app: &App) {
         app.config.trash_dir.display()
     );
     let modal = Paragraph::new(text)
+        .style(Style::default().fg(theme::TEXT))
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme::WARN))
+                .title_style(Style::default().fg(theme::WARN).add_modifier(Modifier::BOLD))
                 .title(" Confirm Move to Trash "),
         );
     f.render_widget(modal, area);
@@ -826,12 +889,15 @@ fn draw_done(f: &mut Frame<'_>, report: MoveReport) {
         report.trash_dir.display()
     );
     let panel = Paragraph::new(text)
+        .style(Style::default().fg(theme::TEXT))
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Green))
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme::KEEP))
+                .title_style(Style::default().fg(theme::KEEP).add_modifier(Modifier::BOLD))
                 .title(" Move Complete "),
         );
     f.render_widget(panel, area);

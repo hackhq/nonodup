@@ -37,7 +37,7 @@ fn main() -> Result<()> {
             if args.dry_run {
                 println!(
                     "{} Dry-run: would restore {} files ({}) from {}",
-                    "ℹ".cyan().bold(),
+                    "ℹ".magenta().bold(),
                     report.restored_count,
                     format_bytes(report.restored_bytes),
                     args.trash_dir.display()

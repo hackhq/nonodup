@@ -2,9 +2,11 @@
 
 # nonodup
 
-**Series-aware visual duplicate image finder written in Rust — keep your photo albums intact, quarantine duplicates to `<target>_trash/`, and review side-by-side in your terminal.**
+**Series-aware visual duplicate image & video finder written in Rust — keep your albums intact, quarantine duplicates to `<target>_trash/`, and review side-by-side in your terminal.**
 
 ![Rust](https://img.shields.io/badge/Rust-1.80%2B-A855F7?style=flat-square&logo=rust&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-D8B4FE?style=flat-square)
+![CI](https://img.shields.io/github/actions/workflow/status/hackhq/nonodup/ci.yml?style=flat-square&color=A855F7)
 ![Interface](https://img.shields.io/badge/UI-TUI%20%2B%20CLI-E879F9?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-6B469B?style=flat-square)
 
@@ -25,15 +27,19 @@ Most duplicate finders only compare file hashes or resolution, which often break
 
 ## Key Features
 
+- **Images + Videos + HEIC/RAW**
+  - **Images:** Native `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, `AVIF`, plus **HEIC/HEIF** (`heif-convert`/`magick`/`ffmpeg`) and **Camera RAW** (`DNG`, `CR2`, `CR3`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`, `PEF`, `SRW` via `magick`/`ffmpeg`/`dcraw`).
+  - **Videos:** Multi-frame proportional visual fingerprinting (`10%..90%` via `ffmpeg`/`ffprobe`) + duration & codec/bitrate/FPS/audio scoring across `MP4`, `MKV`, `MOV`, `AVI`, `WebM`, `M4V`, `TS`.
 - **Visual 100% Default (`--threshold 0`) + Exact Mode (`--exact`)**
   - Default mode combines **BLAKE3** exact hashing with **64-bit DCT `pHash` + `dHash`** indexed in a **BK-Tree** — catching identical files, re-saved formats (`PNG` ↔ `JPEG`), and exact visual matches without mixing up burst shots.
-  - Want looser matching for resized/recompressed images? Raise `--threshold 2..8`.
-  - Want pure byte-for-byte speed? Pass `--exact` to skip full pixel decoding and match via `BLAKE3` only.
+  - Want looser matching for resized/recompressed media? Raise `--threshold 2..8`.
+  - Want pure byte-for-byte speed? Pass `--exact` to skip full pixel/video decoding and match via `BLAKE3` only.
+- **Persistent Hash Cache** — Automatically caches hashes by `(path, size, mtime)` in your OS cache directory so repeat scans finish in seconds (`--no-cache` or `--cache-file` available).
 - **Amethyst Dusk Interactive TUI**
-  - **Live Scan Dashboard:** Progress gauge, real-time throughput sparkline (`img/s`), peak speed, and dynamic recent-files feed.
-  - **Side-by-Side Terminal Image Preview:** Compare the primary `[KEEP]` photo against each candidate directly inside the terminal (`Kitty`, `Ghostty`, `WezTerm`, `iTerm2`, `Sixel`, with automatic Unicode halfblocks fallback).
+  - **Live Scan Dashboard:** Progress gauge, real-time throughput sparkline, peak speed, and dynamic recent-files feed.
+  - **Side-by-Side Terminal Preview:** Compare the primary `[KEEP]` image or video thumbnail against each candidate inside the terminal (`Kitty`, `Ghostty`, `WezTerm`, `iTerm2`, `Sixel`, or automatic Unicode halfblocks fallback), with live filter (`/`), external viewer (`o`), and per-component score breakdown.
 - **Rich CLI Mode (`--cli`)** — Styled `indicatif` progress bars and colorized group summaries for headless runs or quick piping.
-- **EXIF-Aware** — Reads `DateTimeOriginal` and normalizes `Orientation` tags before visual hashing and previewing.
+- **Metadata-Aware** — Reads EXIF `DateTimeOriginal`/`Orientation` for images and container `creation_time`/rotation for videos.
 
 ---
 
@@ -114,22 +120,27 @@ cargo build --release
 ### Common Recipes
 
 ```bash
-# 1. Interactive TUI scan (Visual 100% default -> moves selected files to ./Photos_trash/)
+# 1. Interactive TUI scan (images + videos, Visual 100% default -> moves to ./Photos_trash/)
 nonodup scan ./Photos
 
-# 2. Preview matches safely without moving anything
+# 2. Scan only videos or only images
+nonodup scan ./Media --media videos --threshold 4
+nonodup scan ./Photos --media images
+
+# 3. Preview matches safely without moving anything
 nonodup scan ./Photos --dry-run
 
-# 3. Fast byte-for-byte exact deduplication (skips pixel decoding)
+# 4. Fast byte-for-byte exact deduplication (skips pixel/frame decoding)
 nonodup scan ./Photos --exact
 
-# 4. Also catch resized or recompressed copies (allow small pHash distance)
-nonodup scan ./Photos --threshold 4
+# 5. Bypass or customize the persistent hash cache
+nonodup scan ./Photos --no-cache
+nonodup scan ./Photos --cache-file ./.nonodup-cache.json
 
-# 5. Rich CLI output with auto-confirm (great for scripts)
+# 6. Rich CLI output with auto-confirm (great for scripts)
 nonodup scan ./Photos --cli --yes
 
-# 6. Restore all quarantined files back to their original paths
+# 7. Restore all quarantined files back to their original paths
 nonodup undo ./Photos_trash
 ```
 
@@ -152,11 +163,14 @@ nonodup undo ./Photos_trash
 | --- | --- | --- |
 | `--threshold <0..=64>` | `0` | Max pHash Hamming distance (`0` = 100% visual match) |
 | `--exact` | `false` | Match byte-for-byte identical files via BLAKE3 only (skips perceptual hashing) |
+| `--media <MODE>` | `all` | Media types to scan: `all`, `images`, or `videos` |
+| `--no-cache` | `false` | Disable persistent hash cache and recompute everything |
+| `--cache-file <PATH>` | OS cache dir | Custom path for the persistent hash cache file |
 | `--trash-dir <PATH>` | `<target>_trash` | Custom quarantine directory (default sits beside `<PATH>`) |
 | `--cli` | `false` | Use rich CLI progress bars & summary instead of the TUI |
 | `--dry-run` | `false` | Inspect groups and scores without moving any files |
 | `-y, --yes` | `false` | Skip confirmation prompt in `--cli` mode |
-| `--min-size <BYTES>` | `1024` | Ignore image files smaller than this size |
+| `--min-size <BYTES>` | `1024` | Ignore media files smaller than this size |
 | `--threads <N>` | Auto | Number of Rayon worker threads |
 
 ### `nonodup undo <TRASH_DIR>`
@@ -174,10 +188,12 @@ nonodup undo ./Photos_trash
 | `↑` / `↓` or `j` / `k` | Switch duplicate group |
 | `←` / `→` or `h` / `l` / `Tab` | Select file inside current group |
 | `Space` | Toggle `KEEP` / `TRASH` for selected file |
+| `o` | Open selected image or video in system viewer |
+| `/` | Filter groups live by path, reason, or `image`/`video` |
 | `a` | Reset current group to Series-First recommendations |
 | `s` | Mark all files in current group as `KEEP` |
 | `Enter` | Open confirmation modal to move marked files to `<target>_trash/` |
-| `q` / `Esc` | Quit without moving files |
+| `q` / `Esc` | Clear active filter or quit without moving files |
 
 > **Terminal Image Previews:** Powered by [`ratatui-image`](https://github.com/benjajaja/ratatui-image). Works natively in **Kitty**, **Ghostty**, **WezTerm**, **iTerm2**, and **Sixel** terminals, and automatically falls back to crisp Unicode halfblocks elsewhere.
 
@@ -200,12 +216,21 @@ Running `nonodup undo ./Photos_trash` reads `manifest.json`, restores files back
 
 ---
 
-## Supported Image Formats
+## Supported Media Formats
 
-`JPEG` · `PNG` · `WebP` · `GIF` · `BMP` · `TIFF`
+- **Images (Native):** `JPEG` · `PNG` · `WebP` · `GIF` · `BMP` · `TIFF` · `AVIF`
+- **Images (HEIC / Camera RAW, via `heif-convert` / `magick` / `ffmpeg` / `dcraw`):** `HEIC` · `HEIF` · `DNG` · `CR2` · `CR3` · `NEF` · `ARW` · `ORF` · `RW2` · `RAF` · `PEF` · `SRW`
+- **Videos (via `ffmpeg` / `ffprobe`):** `MP4` · `MKV` · `MOV` · `AVI` · `WebM` · `M4V` · `WMV` · `FLV` · `TS` · `MTS` · `M2TS` · `3GP`
 
 ## Roadmap
 
-- [ ] **Video Visual Fingerprinting** — Multi-frame sampling + duration comparison via `ffmpeg` / `ffprobe`
-- [ ] **Persistent Hash Cache** — Skip re-hashing unchanged files across repeat scans
-- [ ] **HEIC / RAW Support** — Decode Apple HEIC and camera RAW formats
+- [x] **Video Visual Fingerprinting** — Multi-frame sampling + duration comparison via `ffmpeg` / `ffprobe`
+- [x] **Persistent Hash Cache** — Skip re-hashing unchanged files across repeat scans
+- [x] **HEIC / RAW Support** — Decode Apple HEIC and camera RAW formats
+- [x] **TUI Review Enhancements** — Live group filter (`/`), open externally (`o`), and live score breakdown
+- [ ] **Real TUI Screenshots in README** — Capture live terminal screenshots to replace ASCII mockups
+- [ ] **Prebuilt Release Binaries** — Automated GitHub Releases for Linux / macOS / Windows
+
+## License
+
+[MIT](LICENSE) © 2026 Sirapoj Preedaphon

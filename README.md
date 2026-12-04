@@ -1,6 +1,13 @@
-<div align="center">
+```text
+ ╭────────╮     ███╗   ██╗  ██████╗  ███╗   ██╗  ██████╗  ██████╗  ██╗   ██╗ ██████╗ 
+ │ ╭──────┴─╮   ████╗  ██║ ██╔═══██╗ ████╗  ██║ ██╔═══██╗ ██╔══██╗ ██║   ██║ ██╔══██╗
+ │ │  /\  o │   ██╔██╗ ██║ ██║   ██║ ██╔██╗ ██║ ██║   ██║ ██║  ██║ ██║   ██║ ██████╔╝
+ │ │ /  \/\ │   ██║╚██╗██║ ██║   ██║ ██║╚██╗██║ ██║   ██║ ██║  ██║ ██║   ██║ ██╔═══╝ 
+ ╰─┤/      \│   ██║ ╚████║ ╚██████╔╝ ██║ ╚████║ ╚██████╔╝ ██████╔╝ ╚██████╔╝ ██║     
+   ╰────────╯   ╚═╝  ╚═══╝  ╚═════╝  ╚═╝  ╚═══╝  ╚═════╝  ╚═════╝   ╚═════╝  ╚═╝     
+```
 
-# nonodup
+<div align="center">
 
 **Series-aware visual duplicate image & video finder written in Rust — keep your albums intact, quarantine duplicates to `<target>_trash/`, and review side-by-side in your terminal.**
 
@@ -45,28 +52,13 @@ Most duplicate finders only compare file hashes or resolution, which often break
 
 ## Preview
 
-### Interactive TUI — Scan Dashboard & Side-by-Side Review
+### Interactive TUI — Scan Dashboard
 
-```text
-╭─ Scan Dashboard ─────────────────────────────────────────────────────────────╮
-│  nonodup   Scanning ./Photos  →  Trash: ./Photos_trash                       │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭─ Phase 2/4: Hashing & EXIF ──────────────────────────────────────────────────╮
-│██████████████████████████████████████░░░░░░  78.4% (3,356/4,280) · 485 img/s │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭─ Throughput (img/s) · Peak: 520 · Warnings: 0 ───────────────────────────────╮
-│▁▂▄▆▇██▇█▆▇██▇▆▇██▇█▆▅▆▇██▇█▇▆▇██▇█▆▇██▇█▇▆▇██▇█▆▇██▇█▇▆▇██▇█▆▅▆▇██▇█▇▆▇██▇█▆│
-╰──────────────────────────────────────────────────────────────────────────────╯
+![nonodup TUI Scan Dashboard](assets/tui-scan.png)
 
-╭─ Groups (18) ──────────────┬─────────────────────────────────────────────────╮
-│ ▶ #1 IMG_1042 (3f · 100%)  │  ✓ KEEP · IMG_1042.png    ✗ TRASH · IMG_1042(1) │
-│   #2 DSC08812 (2f · 100%)  │  [ Side-by-side image     [ Side-by-side image  │
-│   #3 PXL_2025 (2f ·  96%)  │    preview in terminal ]    preview in terminal]│
-│                            ├─────────────────────────────────────────────────┤
-│                            │ KEEP   112  trip/IMG_1042.png   Series 1041..43 │
-│                            │ TRASH  -25  Downloads/IMG_1042 (1).png  Copy    │
-╰────────────────────────────┴─────────────────────────────────────────────────╯
-```
+### Interactive TUI — Side-by-Side Image Review
+
+![nonodup TUI Side-by-Side Review](assets/tui-review.png)
 
 ### Rich CLI Mode (`--cli`)
 
@@ -229,7 +221,7 @@ Running `nonodup undo ./Photos_trash` reads `manifest.json`, restores files back
 - [x] **Persistent Hash Cache** — Skip re-hashing unchanged files across repeat scans
 - [x] **HEIC / RAW Support** — Decode Apple HEIC and camera RAW formats
 - [x] **TUI Review Enhancements** — Live group filter (`/`), open externally (`o`), and live score breakdown
-- [ ] **Real TUI Screenshots in README** — Capture live terminal screenshots to replace ASCII mockups
+- [x] **Real TUI Screenshots in README** — Live terminal screenshots added above
 - [ ] **Prebuilt Release Binaries** — Automated GitHub Releases for Linux / macOS / Windows
 
 ## License

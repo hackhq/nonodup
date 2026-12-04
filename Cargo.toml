@@ -2,7 +2,12 @@
 name = "nonodup"
 version = "0.1.0"
 edition = "2021"
-description = "Series-aware visual duplicate image finder with safe <target>_trash quarantine and TUI preview"
+description = "Series-aware visual duplicate image & video finder with safe <target>_trash quarantine and TUI preview"
+license = "MIT"
+repository = "https://github.com/hackhq/nonodup"
+readme = "README.md"
+keywords = ["cli", "tui", "duplicate", "images", "video"]
+categories = ["command-line-utilities", "multimedia"]
 
 [dependencies]
 anyhow = "1"

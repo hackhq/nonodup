@@ -107,13 +107,25 @@ pub fn move_to_trash(
         }
 
         let desired_dest = trash_dir.join(&m.item.rel_path);
-        if let Some(parent) = desired_dest.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
-        let dest = unique_destination(&desired_dest);
+        let move_step = (|| -> Result<PathBuf> {
+            if let Some(parent) = desired_dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            let dest = unique_destination(&desired_dest);
+            move_file_safe(&m.item.path, &dest, m.item.size_bytes)?;
+            Ok(dest)
+        })();
 
-        move_file_safe(&m.item.path, &dest, m.item.size_bytes)?;
+        let dest = match move_step {
+            Ok(dest) => dest,
+            Err(err) => {
+                if report.moved_count > 0 {
+                    let _ = write_manifest_atomic(&report.manifest_path, &manifest);
+                }
+                return Err(err);
+            }
+        };
 
         manifest.entries.push(TrashedEntry {
             original_path: m.item.path.clone(),
@@ -125,9 +137,9 @@ pub fn move_to_trash(
         report.moved_bytes += m.item.size_bytes;
     }
 
-    let json = serde_json::to_string_pretty(&manifest)?;
-    fs::write(&report.manifest_path, json)
-        .with_context(|| format!("Failed to write {}", report.manifest_path.display()))?;
+    if report.moved_count > 0 {
+        write_manifest_atomic(&report.manifest_path, &manifest)?;
+    }
 
     Ok(report)
 }
@@ -142,8 +154,9 @@ pub fn undo_trash(trash_dir: &Path, dry_run: bool) -> Result<UndoReport> {
 
     let mut report = UndoReport::default();
     let mut unmoved = Vec::new();
+    let mut iter = manifest.entries.into_iter().rev();
 
-    for entry in manifest.entries.into_iter().rev() {
+    while let Some(entry) = iter.next() {
         if !entry.trash_path.exists() {
             report.skipped.push(format!(
                 "Missing trashed file: {}",
@@ -162,11 +175,23 @@ pub fn undo_trash(trash_dir: &Path, dry_run: bool) -> Result<UndoReport> {
         }
 
         if !dry_run {
-            if let Some(parent) = entry.original_path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            let restore_step = (|| -> Result<()> {
+                if let Some(parent) = entry.original_path.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("Failed to create {}", parent.display()))?;
+                }
+                move_file_safe(&entry.trash_path, &entry.original_path, entry.size_bytes)?;
+                Ok(())
+            })();
+
+            if let Err(err) = restore_step {
+                unmoved.push(entry);
+                unmoved.extend(iter);
+                unmoved.reverse();
+                manifest.entries = unmoved;
+                let _ = write_manifest_atomic(&manifest_path, &manifest);
+                return Err(err);
             }
-            move_file_safe(&entry.trash_path, &entry.original_path, entry.size_bytes)?;
         } else {
             unmoved.push(entry.clone());
         }
@@ -183,14 +208,22 @@ pub fn undo_trash(trash_dir: &Path, dry_run: bool) -> Result<UndoReport> {
             cleanup_empty_dirs(trash_dir);
         } else {
             manifest.entries = unmoved;
-            let json = serde_json::to_string_pretty(&manifest)?;
-            fs::write(&manifest_path, json)?;
+            write_manifest_atomic(&manifest_path, &manifest)?;
         }
     } else {
         report.remaining_entries = unmoved.len();
     }
 
     Ok(report)
+}
+
+fn write_manifest_atomic(path: &Path, manifest: &TrashManifest) -> Result<()> {
+    let json = serde_json::to_string_pretty(manifest)?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)
+        .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path).with_context(|| format!("Failed to commit {}", path.display()))?;
+    Ok(())
 }
 
 fn unique_destination(desired: &Path) -> PathBuf {
@@ -249,8 +282,21 @@ fn move_file_safe(src: &Path, dst: &Path, expected_size: u64) -> Result<()> {
 }
 
 fn is_cross_device(err: &io::Error) -> bool {
-    // EXDEV on Unix is errno 18; Checking raw_os_error avoids libc dependency.
-    err.kind() == io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(18)
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(18)
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 fn cleanup_empty_dirs(dir: &Path) {
@@ -264,4 +310,161 @@ fn cleanup_empty_dirs(dir: &Path) {
         }
     }
     let _ = fs::remove_dir(dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{GroupMember, MatchKind, MediaItem, MediaKind, ScoreBreakdown, VisualHash};
+    use tempfile::TempDir;
+
+    fn make_trash_member(source_root: &Path, rel_path: &str, bytes: &[u8]) -> GroupMember {
+        let path = source_root.join(rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, bytes).unwrap();
+        let rel = PathBuf::from(rel_path);
+        let file_name = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let stem = rel
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let parent_dir = path.parent().unwrap_or(source_root).to_path_buf();
+
+        GroupMember {
+            item: MediaItem {
+                id: 0,
+                path,
+                rel_path: rel,
+                parent_dir,
+                file_name,
+                stem,
+                kind: MediaKind::Image,
+                size_bytes: bytes.len() as u64,
+                width: 100,
+                height: 100,
+                format_label: "JPEG".to_string(),
+                format_rank: 1,
+                blake3: [0; 32],
+                visual_hash: VisualHash { phash: 0, dhash: 0 },
+                video_meta: None,
+                video_fingerprint: None,
+                exif_datetime: None,
+                mtime: None,
+                has_exif: false,
+            },
+            score: ScoreBreakdown {
+                series_score: 0,
+                temporal_score: 0,
+                quality_score: 0,
+                penalty: 0,
+                tiebreaker: 0,
+                total: 0,
+                reasons: Vec::new(),
+            },
+            action: Action::Trash,
+            recommended: Action::Trash,
+        }
+    }
+
+    fn make_group(members: Vec<GroupMember>) -> DuplicateGroup {
+        DuplicateGroup {
+            id: 1,
+            match_kind: MatchKind::Exact,
+            similarity_pct: 100,
+            members,
+        }
+    }
+
+    #[test]
+    fn unique_destination_and_undo_never_overwrites_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        let source_root = tmp.path().join("Photos");
+        let trash_dir = tmp.path().join("Photos_trash");
+
+        let g1 = vec![make_group(vec![make_trash_member(
+            &source_root,
+            "dup/img.jpg",
+            b"first",
+        )])];
+        let rep1 = move_to_trash(&g1, &source_root, &trash_dir, false).unwrap();
+        assert_eq!(rep1.moved_count, 1);
+        assert!(trash_dir.join("dup/img.jpg").exists());
+
+        let g2 = vec![make_group(vec![make_trash_member(
+            &source_root,
+            "dup/img.jpg",
+            b"second",
+        )])];
+        let rep2 = move_to_trash(&g2, &source_root, &trash_dir, false).unwrap();
+        assert_eq!(rep2.moved_count, 1);
+        assert!(trash_dir.join("dup/img_1.jpg").exists());
+
+        // Recreate original path so undo refuses to overwrite it
+        let orig = source_root.join("dup/img.jpg");
+        fs::write(&orig, b"existing").unwrap();
+
+        let undo = undo_trash(&trash_dir, false).unwrap();
+        assert_eq!(undo.restored_count, 0);
+        assert_eq!(undo.remaining_entries, 2);
+        assert_eq!(undo.skipped.len(), 2);
+        assert_eq!(fs::read(&orig).unwrap(), b"existing");
+        assert!(trash_dir.join(MANIFEST_FILENAME).exists());
+    }
+
+    #[test]
+    fn undo_dry_run_preserves_manifest_and_trashed_files() {
+        let tmp = TempDir::new().unwrap();
+        let source_root = tmp.path().join("Photos");
+        let trash_dir = tmp.path().join("Photos_trash");
+
+        let groups = vec![make_group(vec![make_trash_member(
+            &source_root,
+            "a/photo.jpg",
+            b"payload",
+        )])];
+        move_to_trash(&groups, &source_root, &trash_dir, false).unwrap();
+
+        let dry = undo_trash(&trash_dir, true).unwrap();
+        assert_eq!(dry.restored_count, 1);
+        assert_eq!(dry.remaining_entries, 1);
+        assert!(!source_root.join("a/photo.jpg").exists());
+        assert!(trash_dir.join("a/photo.jpg").exists());
+        assert!(trash_dir.join(MANIFEST_FILENAME).exists());
+    }
+
+    #[test]
+    fn move_to_trash_flushes_manifest_on_partial_failure() {
+        let tmp = TempDir::new().unwrap();
+        let source_root = tmp.path().join("Photos");
+        let trash_dir = tmp.path().join("Photos_trash");
+        fs::create_dir_all(&trash_dir).unwrap();
+        // Pre-create a regular file named `blocker` so `create_dir_all(trash_dir/blocker)` fails
+        fs::write(trash_dir.join("blocker"), b"not-a-dir").unwrap();
+
+        let groups = vec![make_group(vec![
+            make_trash_member(&source_root, "ok/a.jpg", b"aaa"),
+            make_trash_member(&source_root, "blocker/b.jpg", b"bbb"),
+        ])];
+
+        let err = move_to_trash(&groups, &source_root, &trash_dir, false).unwrap_err();
+        assert!(err.to_string().contains("Failed to create"));
+        assert!(!source_root.join("ok/a.jpg").exists());
+        assert!(source_root.join("blocker/b.jpg").exists());
+        assert!(trash_dir.join("ok/a.jpg").exists());
+        assert!(trash_dir.join(MANIFEST_FILENAME).exists());
+
+        // Remove blocker file and verify undo restores ok/a.jpg cleanly
+        fs::remove_file(trash_dir.join("blocker")).unwrap();
+        let undo = undo_trash(&trash_dir, false).unwrap();
+        assert_eq!(undo.restored_count, 1);
+        assert!(source_root.join("ok/a.jpg").exists());
+        assert!(!trash_dir.exists());
+    }
 }

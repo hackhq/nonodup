@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "nonodup",
     version,
-    about = "Series-aware visual duplicate image finder with safe <target>_trash quarantine"
+    about = "Series-aware visual duplicate image & video finder with safe <target>_trash quarantine"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -23,7 +23,7 @@ pub enum MediaFilter {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Scan a folder for visual/exact duplicate images and move lower-priority duplicates to <target>_trash/
+    /// Scan a folder for visual/exact duplicate images & videos and move lower-priority duplicates to <target>_trash/
     Scan(ScanArgs),
     /// Restore previously moved files from a trash directory using its manifest.json
     Undo(UndoArgs),
@@ -31,7 +31,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, Args)]
 pub struct ScanArgs {
-    /// Target directory to scan for duplicate images
+    /// Target directory to scan for duplicate images & videos
     pub path: PathBuf,
 
     /// Maximum perceptual hash Hamming distance (0..=64); 0 = 100% visual pHash match (default), higher values allow looser matches (e.g., 2-6 for recompressed/resized photos)
@@ -58,7 +58,7 @@ pub struct ScanArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
-    /// Ignore image files smaller than this size in bytes
+    /// Ignore media files smaller than this size in bytes
     #[arg(long, default_value_t = 1024)]
     pub min_size: u64,
 

@@ -11,9 +11,10 @@
 
 **Series-aware visual duplicate image & video finder written in Rust — keep your albums intact, quarantine duplicates to `<target>_trash/`, and review side-by-side in your terminal.**
 
-![Rust](https://img.shields.io/badge/Rust-1.80%2B-A855F7?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.88%2B-A855F7?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-D8B4FE?style=flat-square)
 ![CI](https://img.shields.io/github/actions/workflow/status/hackhq/nonodup/ci.yml?style=flat-square&color=A855F7)
+[![Release](https://img.shields.io/github/v/release/hackhq/nonodup?style=flat-square&color=A855F7)](https://github.com/hackhq/nonodup/releases/latest)
 ![Interface](https://img.shields.io/badge/UI-TUI%20%2B%20CLI-E879F9?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-6B469B?style=flat-square)
 
@@ -88,9 +89,45 @@ The highest-scoring file in each group is marked **`KEEP`**; all others are mark
 
 ## Installation
 
-Requires **Rust 1.80+** (`cargo` / `rustc`).
+### Download prebuilt binary (Recommended)
+
+Grab the latest archive for your platform from [GitHub Releases](https://github.com/hackhq/nonodup/releases/latest) — no Rust toolchain required:
+
+| Platform | Architecture | Archive |
+| --- | --- | --- |
+| **Linux** | x86_64 | `nonodup-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| **macOS** | Apple Silicon (M1–M4) | `nonodup-<version>-aarch64-apple-darwin.tar.gz` |
+| **macOS** | Intel | `nonodup-<version>-x86_64-apple-darwin.tar.gz` |
+| **Windows** | x86_64 | `nonodup-<version>-x86_64-pc-windows-msvc.zip` |
+
+#### Linux / macOS
+
+```bash
+# Replace <version> and <target> with the archive you downloaded
+tar -xzf nonodup-<version>-<target>.tar.gz
+cd nonodup-<version>-<target>
+
+# Install into ~/.local/bin (or run ./nonodup directly)
+mkdir -p ~/.local/bin
+install -m 755 nonodup ~/.local/bin/nonodup
+```
+
+> **macOS note:** Because the release binary is unsigned, if Gatekeeper blocks it on first run, clear the quarantine attribute with `xattr -d com.apple.quarantine ~/.local/bin/nonodup`.
+
+#### Windows (PowerShell)
+
+```powershell
+Expand-Archive .\nonodup-<version>-x86_64-pc-windows-msvc.zip -DestinationPath .
+.\nonodup-<version>-x86_64-pc-windows-msvc\nonodup.exe --help
+```
+
+*(Optional)* Verify integrity against `SHA256SUMS.txt` from the same release (`sha256sum -c --ignore-missing SHA256SUMS.txt` on Linux, or compare `shasum -a 256 nonodup-*.tar.gz` against `SHA256SUMS.txt` on macOS).
+
+> **Optional runtime dependencies:** Native images (`JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, `AVIF`) work out of the box. Install `ffmpeg` (includes `ffprobe`) for **video** fingerprinting, and `heif-convert` / `magick` / `dcraw` for **HEIC & Camera RAW** support.
 
 ### Install from source
+
+Requires **Rust 1.88+** (`cargo` / `rustc`).
 
 ```bash
 git clone https://github.com/hackhq/nonodup.git
@@ -222,7 +259,7 @@ Running `nonodup undo ./Photos_trash` reads `manifest.json`, restores files back
 - [x] **HEIC / RAW Support** — Decode Apple HEIC and camera RAW formats
 - [x] **TUI Review Enhancements** — Live group filter (`/`), open externally (`o`), and live score breakdown
 - [x] **Real TUI Screenshots in README** — Live terminal screenshots added above
-- [ ] **Prebuilt Release Binaries** — Automated GitHub Releases for Linux / macOS / Windows
+- [x] **Prebuilt Release Binaries** — Automated GitHub Releases for Linux / macOS / Windows
 
 ## License
 

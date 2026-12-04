@@ -1,7 +1,8 @@
 [package]
 name = "nonodup"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Series-aware visual duplicate image & video finder with safe <target>_trash quarantine and TUI preview"
 license = "MIT"
 repository = "https://github.com/hackhq/nonodup"
@@ -29,3 +30,7 @@ walkdir = "2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

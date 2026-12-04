@@ -185,6 +185,7 @@ nonodup undo ./Photos_trash
 
 | Key | Action |
 | --- | --- |
+| `p` / `Space` | Pause or resume an active scan |
 | `↑` / `↓` or `j` / `k` | Switch duplicate group |
 | `←` / `→` or `h` / `l` / `Tab` | Select file inside current group |
 | `Space` | Toggle `KEEP` / `TRASH` for selected file |

@@ -54,6 +54,21 @@ pub fn run_scan(
     cancel: Arc<AtomicBool>,
     events: Option<&mpsc::Sender<ScanEvent>>,
 ) -> Result<ScanResult> {
+    run_scan_with_pause(config, cancel, Arc::new(AtomicBool::new(false)), events)
+}
+
+fn wait_if_paused(pause: &AtomicBool, cancel: &AtomicBool) {
+    while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+pub fn run_scan_with_pause(
+    config: &ScanConfig,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    events: Option<&mpsc::Sender<ScanEvent>>,
+) -> Result<ScanResult> {
     let started = Instant::now();
     let emit = |ev: ScanEvent| {
         if let Some(tx) = events {
@@ -102,6 +117,7 @@ pub fn run_scan(
         });
 
     for entry in walker {
+        wait_if_paused(&pause, &cancel);
         if cancel.load(Ordering::Relaxed) {
             emit(ScanEvent::Cancelled);
             anyhow::bail!("Scan cancelled");
@@ -159,6 +175,7 @@ pub fn run_scan(
             .par_iter()
             .enumerate()
             .map(|(id, cand)| {
+                wait_if_paused(&pause, &cancel);
                 if cancel.load(Ordering::Relaxed) {
                     return (None, None);
                 }

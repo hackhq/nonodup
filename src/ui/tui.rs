@@ -32,7 +32,7 @@ use crate::model::{
     format_bytes, format_duration, Action, DuplicateGroup, MatchKind, MediaItem, MediaKind,
     ScanEvent, ScanPhase, ScanResult,
 };
-use crate::scanner::{run_scan, ScanConfig};
+use crate::scanner::{run_scan_with_pause, ScanConfig};
 use crate::trash::{move_to_trash, MoveReport};
 use crate::ui::cli_view;
 use crate::video::extract_video_preview;
@@ -107,6 +107,9 @@ struct App {
     hashed_done: usize,
     error_count: usize,
     started_at: Instant,
+    paused: bool,
+    paused_at: Option<Instant>,
+    paused_total: Duration,
     last_tick: Instant,
     last_done_sample: usize,
     speed_history: VecDeque<u64>,
@@ -140,6 +143,9 @@ impl App {
             hashed_done: 0,
             error_count: 0,
             started_at: Instant::now(),
+            paused: false,
+            paused_at: None,
+            paused_total: Duration::ZERO,
             last_tick: Instant::now(),
             last_done_sample: 0,
             speed_history: VecDeque::with_capacity(512),
@@ -337,11 +343,13 @@ pub fn run_tui_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
 
     let (tx, rx) = mpsc::channel::<ScanEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
     let scan_cfg = config.clone();
     let cancel_worker = Arc::clone(&cancel);
+    let pause_worker = Arc::clone(&pause);
 
     let handle = thread::spawn(move || {
-        if let Err(err) = run_scan(&scan_cfg, cancel_worker, Some(&tx)) {
+        if let Err(err) = run_scan_with_pause(&scan_cfg, cancel_worker, pause_worker, Some(&tx)) {
             let _ = tx.send(ScanEvent::Failed(err.to_string()));
         }
     });
@@ -400,7 +408,7 @@ pub fn run_tui_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
             }
         }
 
-        if matches!(app.screen, Screen::Scanning) {
+        if matches!(app.screen, Screen::Scanning) && !app.paused {
             app.record_speed_sample();
         }
 
@@ -409,25 +417,45 @@ pub fn run_tui_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
         if event::poll(Duration::from_millis(60))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    handle_key(&mut app, key.code, &cancel)?;
+                    handle_key(&mut app, key.code, &cancel, &pause)?;
                 }
             }
         }
     }
 
     cancel.store(true, Ordering::Relaxed);
+    pause.store(false, Ordering::Relaxed);
     let _ = handle.join();
     Ok(())
 }
 
-fn handle_key(app: &mut App, code: KeyCode, cancel: &Arc<AtomicBool>) -> Result<()> {
+fn handle_key(
+    app: &mut App,
+    code: KeyCode,
+    cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
+) -> Result<()> {
     match app.screen {
-        Screen::Scanning => {
-            if matches!(code, KeyCode::Char('q') | KeyCode::Esc) {
+        Screen::Scanning => match code {
+            KeyCode::Char('p') | KeyCode::Char(' ') => {
+                app.paused = !app.paused;
+                pause.store(app.paused, Ordering::Relaxed);
+                if app.paused {
+                    app.paused_at = Some(Instant::now());
+                } else {
+                    if let Some(t) = app.paused_at.take() {
+                        app.paused_total += t.elapsed();
+                    }
+                    app.last_tick = Instant::now();
+                }
+            }
+            KeyCode::Char('q') | KeyCode::Esc => {
                 cancel.store(true, Ordering::Relaxed);
+                pause.store(false, Ordering::Relaxed);
                 app.should_quit = true;
             }
-        }
+            _ => {}
+        },
         Screen::Review if app.filter_editing => match code {
             KeyCode::Esc => {
                 app.filter_query.clear();
@@ -622,6 +650,7 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
     } else {
         ""
     };
+    let paused_badge = if app.paused { " [PAUSED]" } else { "" };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             " nonodup ",
@@ -640,6 +669,12 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
             format!("{}{exact_badge}", app.config.trash_dir.display()),
             Style::default().fg(theme::ACCENT_ORCHID),
         ),
+        Span::styled(
+            paused_badge,
+            Style::default()
+                .fg(theme::WARN)
+                .add_modifier(Modifier::BOLD),
+        ),
     ]))
     .block(themed_block(" Scan Dashboard "));
     f.render_widget(header, chunks[0]);
@@ -649,18 +684,33 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
     } else {
         0.0
     };
-    let elapsed = app.started_at.elapsed().as_secs();
-    let eta_str =
-        if app.hashed_done > 0 && app.discovered > app.hashed_done && app.current_speed > 0 {
-            let rem = (app.discovered - app.hashed_done) as u64 / app.current_speed.max(1);
-            format!("{:02}:{:02}", rem / 60, rem % 60)
-        } else {
-            "--:--".to_string()
-        };
+    let paused_so_far = app.paused_total + app.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
+    let elapsed = app
+        .started_at
+        .elapsed()
+        .saturating_sub(paused_so_far)
+        .as_secs();
+    let eta_str = if app.paused {
+        "PAUSED".to_string()
+    } else if app.hashed_done > 0 && app.discovered > app.hashed_done && app.current_speed > 0 {
+        let rem = (app.discovered - app.hashed_done) as u64 / app.current_speed.max(1);
+        format!("{:02}:{:02}", rem / 60, rem % 60)
+    } else {
+        "--:--".to_string()
+    };
 
+    let gauge_color = if app.paused {
+        theme::WARN
+    } else {
+        theme::PRIMARY
+    };
     let gauge = Gauge::default()
-        .block(themed_block(format!(" {} ", app.phase.label())))
-        .gauge_style(Style::default().fg(theme::PRIMARY).bg(theme::SURFACE))
+        .block(themed_block(format!(
+            " {}{} ",
+            app.phase.label(),
+            paused_badge
+        )))
+        .gauge_style(Style::default().fg(gauge_color).bg(theme::SURFACE))
         .ratio(ratio)
         .label(Span::styled(
             format!(
@@ -718,9 +768,17 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
     )));
     f.render_widget(recent, chunks[3]);
 
+    let pause_label = if app.paused { "Resume   " } else { "Pause   " };
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(
-            " [q] ",
+            " [p] ",
+            Style::default()
+                .fg(theme::PRIMARY_LIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(pause_label, Style::default().fg(theme::TEXT_MUTED)),
+        Span::styled(
+            "[q] ",
             Style::default()
                 .fg(theme::PRIMARY_LIGHT)
                 .add_modifier(Modifier::BOLD),

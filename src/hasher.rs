@@ -32,11 +32,9 @@ pub fn compute_visual_hash(img: &DynamicImage) -> VisualHash {
 /// top-left 8x8 low-frequency block, and thresholds the 63 AC coefficients
 /// against their median.
 pub fn compute_phash(img: &DynamicImage) -> u64 {
-    let gray = img.grayscale().resize_exact(
-        PHASH_SIZE as u32,
-        PHASH_SIZE as u32,
-        FilterType::Triangle,
-    );
+    let gray =
+        img.grayscale()
+            .resize_exact(PHASH_SIZE as u32, PHASH_SIZE as u32, FilterType::Triangle);
     let luma = gray.to_luma8();
 
     let mut row_dct = [[0.0_f64; PHASH_SIZE]; PHASH_SIZE];
@@ -124,7 +122,11 @@ mod tests {
             let yf = y as f32 / h as f32;
             if variant {
                 // High-contrast vertical stripes + wave
-                let r = if (x * 8 / w).is_multiple_of(2) { 240 } else { 20 };
+                let r = if (x * 8 / w).is_multiple_of(2) {
+                    240
+                } else {
+                    20
+                };
                 let g = (((yf * 9.0).sin() + 1.0) * 120.0) as u8;
                 let b = (((xf * 5.0).cos() + 1.0) * 120.0) as u8;
                 Rgb([r, g, b])

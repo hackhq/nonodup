@@ -100,10 +100,9 @@ pub fn move_to_trash(
 
     for m in targets {
         if !m.item.path.exists() {
-            report.skipped.push(format!(
-                "Missing source file: {}",
-                m.item.path.display()
-            ));
+            report
+                .skipped
+                .push(format!("Missing source file: {}", m.item.path.display()));
             continue;
         }
 
@@ -236,13 +235,16 @@ fn move_file_safe(src: &Path, dst: &Path, expected_size: u64) -> Result<()> {
                 src.display()
             );
             fs::remove_file(src).with_context(|| {
-                format!("Copied to {} but failed to remove {}", dst.display(), src.display())
+                format!(
+                    "Copied to {} but failed to remove {}",
+                    dst.display(),
+                    src.display()
+                )
             })?;
             Ok(())
         }
-        Err(err) => Err(err).with_context(|| {
-            format!("Failed to move {} to {}", src.display(), dst.display())
-        }),
+        Err(err) => Err(err)
+            .with_context(|| format!("Failed to move {} to {}", src.display(), dst.display())),
     }
 }
 

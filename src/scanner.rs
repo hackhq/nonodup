@@ -1,9 +1,9 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -57,9 +57,50 @@ pub fn run_scan(
     run_scan_with_pause(config, cancel, Arc::new(AtomicBool::new(false)), events)
 }
 
-fn wait_if_paused(pause: &AtomicBool, cancel: &AtomicBool) {
-    while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+struct PauseTracker<'a> {
+    pause: &'a AtomicBool,
+    cancel: &'a AtomicBool,
+    active_since: Mutex<Option<Instant>>,
+    paused_ms: AtomicU64,
+}
+
+impl<'a> PauseTracker<'a> {
+    fn new(pause: &'a AtomicBool, cancel: &'a AtomicBool) -> Self {
+        Self {
+            pause,
+            cancel,
+            active_since: Mutex::new(None),
+            paused_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn wait(&self) {
+        if !self.pause.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut guard) = self.active_since.lock() {
+            guard.get_or_insert_with(Instant::now);
+        }
+        while self.pause.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Ok(mut guard) = self.active_since.lock() {
+            if let Some(t) = guard.take() {
+                let ms = t.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                self.paused_ms.fetch_add(ms, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn total_paused(&self) -> Duration {
+        let extra = self
+            .active_since
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        Duration::from_millis(self.paused_ms.load(Ordering::Relaxed).saturating_add(extra))
     }
 }
 
@@ -70,6 +111,7 @@ pub fn run_scan_with_pause(
     events: Option<&mpsc::Sender<ScanEvent>>,
 ) -> Result<ScanResult> {
     let started = Instant::now();
+    let pause_tracker = PauseTracker::new(&pause, &cancel);
     let emit = |ev: ScanEvent| {
         if let Some(tx) = events {
             let _ = tx.send(ev);
@@ -117,7 +159,7 @@ pub fn run_scan_with_pause(
         });
 
     for entry in walker {
-        wait_if_paused(&pause, &cancel);
+        pause_tracker.wait();
         if cancel.load(Ordering::Relaxed) {
             emit(ScanEvent::Cancelled);
             anyhow::bail!("Scan cancelled");
@@ -175,7 +217,7 @@ pub fn run_scan_with_pause(
             .par_iter()
             .enumerate()
             .map(|(id, cand)| {
-                wait_if_paused(&pause, &cancel);
+                pause_tracker.wait();
                 if cancel.load(Ordering::Relaxed) {
                     return (None, None);
                 }
@@ -286,6 +328,11 @@ pub fn run_scan_with_pause(
 
     emit(ScanEvent::PhaseChanged(ScanPhase::Done));
 
+    let elapsed_secs = started
+        .elapsed()
+        .saturating_sub(pause_tracker.total_paused())
+        .as_secs_f64();
+
     let warnings = warnings.into_inner().unwrap_or_default();
     let result = ScanResult {
         source_root,
@@ -295,7 +342,7 @@ pub fn run_scan_with_pause(
         cache_hits,
         warnings,
         groups,
-        elapsed_secs: started.elapsed().as_secs_f64(),
+        elapsed_secs,
     };
     emit(ScanEvent::Finished(result.clone()));
     Ok(result)

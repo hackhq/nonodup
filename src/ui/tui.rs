@@ -699,10 +699,10 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
         "--:--".to_string()
     };
 
-    let gauge_color = if app.paused {
-        theme::WARN
+    let (gauge_color, gauge_label_fg) = if app.paused {
+        (theme::WARN, Color::Rgb(14, 10, 22))
     } else {
-        theme::PRIMARY
+        (theme::PRIMARY, theme::TEXT)
     };
     let gauge = Gauge::default()
         .block(themed_block(format!(
@@ -724,7 +724,7 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
                 eta_str
             ),
             Style::default()
-                .fg(theme::TEXT)
+                .fg(gauge_label_fg)
                 .add_modifier(Modifier::BOLD),
         ));
     f.render_widget(gauge, chunks[1]);

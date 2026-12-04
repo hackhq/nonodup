@@ -23,6 +23,9 @@ fn main() -> Result<()> {
                 trash_dir,
                 threshold: args.threshold,
                 exact_only: args.exact,
+                media_filter: args.media,
+                use_cache: !args.no_cache,
+                cache_path: args.cache_file,
                 min_size: args.min_size,
                 threads: args.threads,
             };

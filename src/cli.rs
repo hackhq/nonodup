@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -12,6 +12,13 @@ use clap::{Args, Parser, Subcommand};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MediaFilter {
+    All,
+    Images,
+    Videos,
 }
 
 #[derive(Debug, Subcommand)]
@@ -54,6 +61,18 @@ pub struct ScanArgs {
     /// Ignore image files smaller than this size in bytes
     #[arg(long, default_value_t = 1024)]
     pub min_size: u64,
+
+    /// Media types to scan: all (images + videos), images, or videos
+    #[arg(long, value_enum, default_value_t = MediaFilter::All)]
+    pub media: MediaFilter,
+
+    /// Disable the persistent hash cache and recompute everything
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Custom path for the persistent hash cache file
+    #[arg(long)]
+    pub cache_file: Option<PathBuf>,
 
     /// Number of worker threads (defaults to Rayon's automatic core count)
     #[arg(long)]
@@ -105,7 +124,10 @@ mod tests {
 
         let with_slash = PathBuf::from(format!("{}/", photos.display()));
         let resolved = resolve_default_trash_dir(&with_slash).unwrap();
-        assert_eq!(resolved, tmp.path().canonicalize().unwrap().join("Photos_trash"));
+        assert_eq!(
+            resolved,
+            tmp.path().canonicalize().unwrap().join("Photos_trash")
+        );
     }
 
     #[test]
@@ -115,14 +137,26 @@ mod tests {
             Command::Scan(args) => {
                 assert_eq!(args.threshold, 0);
                 assert!(!args.exact);
+                assert_eq!(args.media, MediaFilter::All);
+                assert!(!args.no_cache);
             }
             _ => panic!("expected scan command"),
         }
 
-        let cli_exact = Cli::parse_from(["nonodup", "scan", ".", "--exact"]);
+        let cli_exact = Cli::parse_from([
+            "nonodup",
+            "scan",
+            ".",
+            "--exact",
+            "--media",
+            "videos",
+            "--no-cache",
+        ]);
         match cli_exact.command {
             Command::Scan(args) => {
                 assert!(args.exact);
+                assert_eq!(args.media, MediaFilter::Videos);
+                assert!(args.no_cache);
             }
             _ => panic!("expected scan command"),
         }

@@ -5,19 +5,20 @@ use std::sync::LazyLock;
 use chrono::NaiveDate;
 use regex::Regex;
 
-use crate::model::{Action, DuplicateGroup, MediaItem, ScoreBreakdown};
+use crate::model::{Action, DuplicateGroup, MediaItem, MediaKind, ScoreBreakdown};
 
 static STEM_SEQ_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*?)(\d+)$").expect("valid regex"));
 
 static COPY_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(\(\d+\)|[-_\s](copy|dup|duplicate|edited)(\s*\d*)?)$")
-        .expect("valid regex")
+    Regex::new(r"(?i)(\(\d+\)|[-_\s](copy|dup|duplicate|edited)(\s*\d*)?)$").expect("valid regex")
 });
 
 static CHAT_FILENAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(received_\d+|img-\d{8}-wa\d+|fb_img_\d+|[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f-]{27})$")
-        .expect("valid regex")
+    Regex::new(
+        r"(?i)^(received_\d+|img-\d{8}-wa\d+|fb_img_\d+|[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f-]{27})$",
+    )
+    .expect("valid regex")
 });
 
 const CLUTTER_DIRS: &[&str] = &[
@@ -153,6 +154,7 @@ impl SeriesContext {
         item: &MediaItem,
         max_pixels_in_group: u64,
         max_bpp_in_group: f64,
+        max_bitrate_in_group: u64,
         oldest_ts_in_group: Option<i64>,
     ) -> ScoreBreakdown {
         let mut reasons = Vec::new();
@@ -249,22 +251,71 @@ impl SeriesContext {
             reasons.push("Temp/chat folder".to_string());
         }
 
-        // 4. Image quality (secondary, max 40 pts)
+        // 4. Media quality (secondary, max ~40 pts)
         let mut quality_score = 0_i32;
-        if max_pixels_in_group > 0 {
-            let res_pts = ((item.pixels() as f64 / max_pixels_in_group as f64) * 20.0).round() as i32;
-            quality_score += res_pts.clamp(0, 20);
-        }
-        quality_score += i32::from(item.format_rank);
+        match item.kind {
+            MediaKind::Image => {
+                if max_pixels_in_group > 0 {
+                    let res_pts =
+                        ((item.pixels() as f64 / max_pixels_in_group as f64) * 20.0).round() as i32;
+                    quality_score += res_pts.clamp(0, 20);
+                }
+                quality_score += i32::from(item.format_rank);
 
-        if item.pixels() > 0 && max_bpp_in_group > 0.0 {
-            let bpp = item.size_bytes as f64 / item.pixels() as f64;
-            let bpp_pts = ((bpp / max_bpp_in_group) * 7.0).round() as i32;
-            quality_score += bpp_pts.clamp(0, 7);
-        }
-        if item.has_exif {
-            quality_score += 5;
-            reasons.push("Has EXIF".to_string());
+                if item.pixels() > 0 && max_bpp_in_group > 0.0 {
+                    let bpp = item.size_bytes as f64 / item.pixels() as f64;
+                    let bpp_pts = ((bpp / max_bpp_in_group) * 7.0).round() as i32;
+                    quality_score += bpp_pts.clamp(0, 7);
+                }
+                if item.has_exif {
+                    quality_score += 5;
+                    reasons.push("Has EXIF".to_string());
+                }
+            }
+            MediaKind::Video => {
+                if max_pixels_in_group > 0 {
+                    let res_pts =
+                        ((item.pixels() as f64 / max_pixels_in_group as f64) * 16.0).round() as i32;
+                    quality_score += res_pts.clamp(0, 16);
+                }
+                if let Some(ref vm) = item.video_meta {
+                    if max_bitrate_in_group > 0 && vm.bitrate > 0 {
+                        let br_pts = ((vm.bitrate as f64 / max_bitrate_in_group as f64) * 10.0)
+                            .round() as i32;
+                        quality_score += br_pts.clamp(0, 10);
+                    }
+                    let codec_lower = vm.codec.to_ascii_lowercase();
+                    let codec_pts = match codec_lower.as_str() {
+                        "av1" | "hevc" | "h265" | "prores" => 6,
+                        "vp9" | "h264" | "avc1" => 5,
+                        _ => 2,
+                    };
+                    quality_score += codec_pts;
+
+                    let fps_pts = if vm.fps >= 50.0 {
+                        3
+                    } else if vm.fps >= 29.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    quality_score += fps_pts;
+
+                    if vm.has_audio {
+                        quality_score += 5;
+                        reasons.push("Has audio".to_string());
+                    }
+                    if !vm.codec.is_empty() && vm.codec != "unknown" {
+                        reasons.push(format!(
+                            "{} {:.0}fps",
+                            vm.codec.to_ascii_uppercase(),
+                            vm.fps
+                        ));
+                    }
+                } else {
+                    quality_score += i32::from(item.format_rank);
+                }
+            }
         }
 
         // 5. Tiebreaker (max 5 pts): older capture/mtime & shallower path
@@ -315,6 +366,13 @@ pub fn score_groups(all_items: &[MediaItem], groups: &mut [DuplicateGroup]) {
             .map(|m| m.item.size_bytes as f64 / m.item.pixels() as f64)
             .fold(0.0_f64, f64::max);
 
+        let max_bitrate = group
+            .members
+            .iter()
+            .filter_map(|m| m.item.video_meta.as_ref().map(|v| v.bitrate))
+            .max()
+            .unwrap_or(0);
+
         let oldest_ts = group
             .members
             .iter()
@@ -322,7 +380,8 @@ pub fn score_groups(all_items: &[MediaItem], groups: &mut [DuplicateGroup]) {
             .min();
 
         for member in &mut group.members {
-            member.score = context.score_member(&member.item, max_pixels, max_bpp, oldest_ts);
+            member.score =
+                context.score_member(&member.item, max_pixels, max_bpp, max_bitrate, oldest_ts);
         }
 
         // Highest total score first; deterministic tie-break on relative path.
@@ -334,7 +393,11 @@ pub fn score_groups(all_items: &[MediaItem], groups: &mut [DuplicateGroup]) {
         });
 
         for (idx, member) in group.members.iter_mut().enumerate() {
-            let rec = if idx == 0 { Action::Keep } else { Action::Trash };
+            let rec = if idx == 0 {
+                Action::Keep
+            } else {
+                Action::Trash
+            };
             member.recommended = rec;
             member.action = rec;
         }

@@ -7,21 +7,25 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use image::ImageReader;
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
+use crate::cache::{default_cache_path, file_mtime_parts, CachedEntry, HashCache};
+use crate::cli::MediaFilter;
 use crate::cluster::cluster_duplicates;
-use crate::exif::{apply_exif_orientation, read_exif_info};
+use crate::decode::{decode_image_oriented, read_image_dimensions};
+pub use crate::decode::{image_format_tier, is_supported_image};
+use crate::exif::read_exif_info;
 use crate::hasher::compute_visual_hash;
 use crate::model::{
-    MediaItem, MediaKind, ScanEvent, ScanPhase, ScanResult, ScanWarning, VisualHash,
+    format_duration, MediaItem, MediaKind, ScanEvent, ScanPhase, ScanResult, ScanWarning,
+    VisualHash,
 };
 use crate::series::score_groups;
-
-pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff",
-];
+use crate::video::{
+    compute_video_fingerprint, ffprobe_available, is_supported_video, probe_video,
+    video_format_tier,
+};
 
 #[derive(Debug, Clone)]
 pub struct ScanConfig {
@@ -29,36 +33,20 @@ pub struct ScanConfig {
     pub trash_dir: PathBuf,
     pub threshold: u32,
     pub exact_only: bool,
+    pub media_filter: MediaFilter,
+    pub use_cache: bool,
+    pub cache_path: Option<PathBuf>,
     pub min_size: u64,
     pub threads: Option<usize>,
 }
 
-pub fn is_supported_image(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| {
-            let lower = ext.to_ascii_lowercase();
-            SUPPORTED_IMAGE_EXTENSIONS.contains(&lower.as_str())
-        })
-        .unwrap_or(false)
-}
-
-pub fn format_tier(path: &Path) -> (String, u8) {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    match ext.as_str() {
-        "tif" | "tiff" => ("TIFF".to_string(), 8),
-        "png" => ("PNG".to_string(), 8),
-        "bmp" => ("BMP".to_string(), 7),
-        "webp" => ("WebP".to_string(), 6),
-        "jpg" | "jpeg" => ("JPEG".to_string(), 5),
-        "gif" => ("GIF".to_string(), 2),
-        other => (other.to_ascii_uppercase(), 3),
-    }
+struct CandidateFile {
+    path: PathBuf,
+    kind: MediaKind,
+    size_bytes: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    mtime: Option<DateTime<Utc>>,
 }
 
 pub fn run_scan(
@@ -73,10 +61,12 @@ pub fn run_scan(
         }
     };
 
-    let source_root = config
-        .target_dir
-        .canonicalize()
-        .with_context(|| format!("Target directory not found: {}", config.target_dir.display()))?;
+    let source_root = config.target_dir.canonicalize().with_context(|| {
+        format!(
+            "Target directory not found: {}",
+            config.target_dir.display()
+        )
+    })?;
     anyhow::ensure!(
         source_root.is_dir(),
         "Target path is not a directory: {}",
@@ -87,7 +77,7 @@ pub fn run_scan(
 
     emit(ScanEvent::PhaseChanged(ScanPhase::Discovering));
 
-    let mut candidate_paths: Vec<(PathBuf, u64)> = Vec::new();
+    let mut candidates: Vec<CandidateFile> = Vec::new();
     let walker = WalkDir::new(&source_root)
         .follow_links(false)
         .into_iter()
@@ -121,57 +111,91 @@ pub fn run_scan(
             continue;
         }
         let path = entry.path();
-        if !is_supported_image(path) {
-            continue;
-        }
+        let kind = match classify_media(path, config.media_filter) {
+            Some(k) => k,
+            None => continue,
+        };
         let Ok(meta) = entry.metadata() else { continue };
         if meta.len() < config.min_size {
             continue;
         }
-        candidate_paths.push((path.to_path_buf(), meta.len()));
+        let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta).unwrap_or((0, 0));
+        let mtime = meta.modified().ok().map(DateTime::<Utc>::from);
+        candidates.push(CandidateFile {
+            path: path.to_path_buf(),
+            kind,
+            size_bytes: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            mtime,
+        });
     }
 
-    // Deterministic discovery ordering
-    candidate_paths.sort_by(|a, b| a.0.cmp(&b.0));
-    let total_discovered = candidate_paths.len();
+    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_discovered = candidates.len();
     emit(ScanEvent::Discovered(total_discovered));
     emit(ScanEvent::PhaseChanged(ScanPhase::Hashing));
 
-    let processed_count = AtomicUsize::new(0);
-    let warnings = Mutex::new(Vec::<ScanWarning>::new());
+    let resolved_cache_path = if config.use_cache {
+        config.cache_path.clone().or_else(default_cache_path)
+    } else {
+        None
+    };
+    let mut cache = resolved_cache_path
+        .as_deref()
+        .map(HashCache::load)
+        .unwrap_or_default();
 
-    let process_all = || -> Vec<Option<MediaItem>> {
-        candidate_paths
+    let processed_count = AtomicUsize::new(0);
+    let cache_hits_count = AtomicUsize::new(0);
+    let warnings = Mutex::new(Vec::<ScanWarning>::new());
+    let require_visual = !config.exact_only;
+
+    type CacheUpdate = (PathBuf, CachedEntry);
+    type WorkerOutcome = (Option<MediaItem>, Option<CacheUpdate>);
+
+    let process_all = || -> Vec<WorkerOutcome> {
+        candidates
             .par_iter()
             .enumerate()
-            .map(|(id, (path, size_bytes))| {
+            .map(|(id, cand)| {
                 if cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return (None, None);
                 }
-                let rel_path = path
+                let rel_path = cand
+                    .path
                     .strip_prefix(&source_root)
-                    .unwrap_or(path)
+                    .unwrap_or(&cand.path)
                     .to_path_buf();
                 let rel_str = rel_path.to_string_lossy().to_string();
 
-                match process_single_image(id, path, &rel_path, *size_bytes, config.exact_only) {
-                    Ok(item) => {
+                if config.use_cache {
+                    if let Some(cached) = cache.get_valid(
+                        &cand.path,
+                        cand.size_bytes,
+                        cand.mtime_secs,
+                        cand.mtime_nanos,
+                        require_visual,
+                    ) {
+                        cache_hits_count.fetch_add(1, Ordering::Relaxed);
+                        let item = item_from_cache(id, cand, &rel_path, cached);
                         let done = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        emit(ScanEvent::Hashed {
-                            done,
-                            total: total_discovered,
-                            rel_path: rel_str,
-                            resolution: format!("{}x{}", item.width, item.height),
-                            exif_label: item.display_timestamp(),
-                            had_error: false,
-                        });
-                        Some(item)
+                        emit_hashed(&emit, done, total_discovered, &rel_str, &item);
+                        return (Some(item), None);
+                    }
+                }
+
+                match process_candidate(id, cand, &rel_path, config.exact_only) {
+                    Ok((item, new_cache_entry)) => {
+                        let done = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        emit_hashed(&emit, done, total_discovered, &rel_str, &item);
+                        (Some(item), Some((cand.path.clone(), new_cache_entry)))
                     }
                     Err(err) => {
                         let done = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
                         if let Ok(mut w) = warnings.lock() {
                             w.push(ScanWarning {
-                                path: path.clone(),
+                                path: cand.path.clone(),
                                 message: err.to_string(),
                             });
                         }
@@ -183,14 +207,14 @@ pub fn run_scan(
                             exif_label: "decode error".to_string(),
                             had_error: true,
                         });
-                        None
+                        (None, None)
                     }
                 }
             })
             .collect()
     };
 
-    let raw_items: Vec<Option<MediaItem>> = if let Some(threads) = config.threads {
+    let raw_results = if let Some(threads) = config.threads {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
             .build()
@@ -205,13 +229,37 @@ pub fn run_scan(
         anyhow::bail!("Scan cancelled");
     }
 
-    let mut items: Vec<MediaItem> = raw_items.into_iter().flatten().collect();
-    // Re-assign contiguous IDs after filtering any unreadable images
+    let mut items = Vec::with_capacity(raw_results.len());
+    let mut cache_dirty = false;
+    for (maybe_item, maybe_entry) in raw_results {
+        if let Some(item) = maybe_item {
+            items.push(item);
+        }
+        if let Some((path, entry)) = maybe_entry {
+            cache.upsert(path, entry);
+            cache_dirty = true;
+        }
+    }
+
+    if cache_dirty {
+        if let Some(ref cache_file) = resolved_cache_path {
+            if let Err(err) = cache.save(cache_file) {
+                if let Ok(mut w) = warnings.lock() {
+                    w.push(ScanWarning {
+                        path: cache_file.clone(),
+                        message: format!("Failed to persist hash cache: {err}"),
+                    });
+                }
+            }
+        }
+    }
+
     for (idx, item) in items.iter_mut().enumerate() {
         item.id = idx;
     }
 
     let total_processed = items.len();
+    let cache_hits = cache_hits_count.load(Ordering::Relaxed);
 
     emit(ScanEvent::PhaseChanged(ScanPhase::Clustering));
     let mut groups = cluster_duplicates(&items, config.threshold, config.exact_only);
@@ -227,6 +275,7 @@ pub fn run_scan(
         trash_dir: config.trash_dir.clone(),
         total_discovered,
         total_processed,
+        cache_hits,
         warnings,
         groups,
         elapsed_secs: started.elapsed().as_secs_f64(),
@@ -235,47 +284,199 @@ pub fn run_scan(
     Ok(result)
 }
 
-fn process_single_image(
+fn classify_media(path: &Path, filter: MediaFilter) -> Option<MediaKind> {
+    match filter {
+        MediaFilter::Images => is_supported_image(path).then_some(MediaKind::Image),
+        MediaFilter::Videos => is_supported_video(path).then_some(MediaKind::Video),
+        MediaFilter::All => {
+            if is_supported_image(path) {
+                Some(MediaKind::Image)
+            } else if is_supported_video(path) {
+                Some(MediaKind::Video)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn emit_hashed<F: Fn(ScanEvent)>(
+    emit: &F,
+    done: usize,
+    total: usize,
+    rel_str: &str,
+    item: &MediaItem,
+) {
+    let resolution = match item.kind {
+        MediaKind::Image => format!("{}x{}", item.width, item.height),
+        MediaKind::Video => {
+            let dur = item
+                .video_meta
+                .as_ref()
+                .map(|v| format_duration(v.duration_secs))
+                .unwrap_or_else(|| "-".to_string());
+            format!("{}x{} · {dur}", item.width, item.height)
+        }
+    };
+    emit(ScanEvent::Hashed {
+        done,
+        total,
+        rel_path: rel_str.to_string(),
+        resolution,
+        exif_label: item.display_timestamp(),
+        had_error: false,
+    });
+}
+
+fn item_from_cache(
     id: usize,
-    path: &Path,
+    cand: &CandidateFile,
     rel_path: &Path,
-    size_bytes: u64,
+    cached: &CachedEntry,
+) -> MediaItem {
+    let (file_name, stem, parent_dir) = path_parts(&cand.path, rel_path);
+    MediaItem {
+        id,
+        path: cand.path.clone(),
+        rel_path: rel_path.to_path_buf(),
+        parent_dir,
+        file_name,
+        stem,
+        kind: cached.kind,
+        size_bytes: cand.size_bytes,
+        width: cached.width,
+        height: cached.height,
+        format_label: cached.format_label.clone(),
+        format_rank: cached.format_rank,
+        blake3: cached.blake3,
+        visual_hash: cached.visual_hash,
+        video_meta: cached.video_meta.clone(),
+        video_fingerprint: cached.video_fingerprint.clone(),
+        exif_datetime: cached.exif_datetime,
+        mtime: cand.mtime,
+        has_exif: cached.has_exif,
+    }
+}
+
+fn process_candidate(
+    id: usize,
+    cand: &CandidateFile,
+    rel_path: &Path,
     exact_only: bool,
-) -> Result<MediaItem> {
-    let blake3 = hash_file_blake3(path)?;
-    let exif_info = read_exif_info(path);
+) -> Result<(MediaItem, CachedEntry)> {
+    let blake3 = hash_file_blake3(&cand.path)?;
+    let (file_name, stem, parent_dir) = path_parts(&cand.path, rel_path);
 
-    let reader = ImageReader::open(path)
-        .with_context(|| format!("Failed to open image {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("Failed to detect format {}", path.display()))?;
+    let item = match cand.kind {
+        MediaKind::Image => {
+            let exif_info = read_exif_info(&cand.path);
+            let (width, height, visual_hash) = if exact_only {
+                let (w, h) = read_image_dimensions(&cand.path, exif_info.orientation)?;
+                (w, h, VisualHash { phash: 0, dhash: 0 })
+            } else {
+                let oriented = decode_image_oriented(&cand.path, exif_info.orientation)?;
+                let w = oriented.width();
+                let h = oriented.height();
+                let vh = compute_visual_hash(&oriented);
+                (w, h, vh)
+            };
+            let (format_label, format_rank) = image_format_tier(&cand.path);
 
-    let (width, height, visual_hash) = if exact_only {
-        let (w, h) = reader
-            .into_dimensions()
-            .with_context(|| format!("Failed to read dimensions {}", path.display()))?;
-        let (w, h) = if (5..=8).contains(&exif_info.orientation) {
-            (h, w)
-        } else {
-            (w, h)
-        };
-        (w, h, VisualHash { phash: 0, dhash: 0 })
-    } else {
-        let decoded = reader
-            .decode()
-            .with_context(|| format!("Failed to decode image {}", path.display()))?;
-        let oriented = apply_exif_orientation(decoded, exif_info.orientation);
-        let w = oriented.width();
-        let h = oriented.height();
-        let vh = compute_visual_hash(&oriented);
-        (w, h, vh)
+            MediaItem {
+                id,
+                path: cand.path.clone(),
+                rel_path: rel_path.to_path_buf(),
+                parent_dir,
+                file_name,
+                stem,
+                kind: MediaKind::Image,
+                size_bytes: cand.size_bytes,
+                width,
+                height,
+                format_label,
+                format_rank,
+                blake3,
+                visual_hash,
+                video_meta: None,
+                video_fingerprint: None,
+                exif_datetime: exif_info.datetime,
+                mtime: cand.mtime,
+                has_exif: exif_info.has_exif,
+            }
+        }
+        MediaKind::Video => {
+            let (width, height, video_meta, creation_time) = if ffprobe_available() {
+                let (w, h, meta, ct) = probe_video(&cand.path)?;
+                (w, h, Some(meta), ct)
+            } else if exact_only {
+                (0, 0, None, None)
+            } else {
+                anyhow::bail!(
+                    "Video visual scanning requires `ffprobe` and `ffmpeg` in PATH (or pass --exact)"
+                );
+            };
+
+            let (visual_hash, video_fingerprint) = if exact_only {
+                (VisualHash { phash: 0, dhash: 0 }, None)
+            } else {
+                let dur = video_meta.as_ref().map(|m| m.duration_secs).unwrap_or(0.0);
+                let fp = compute_video_fingerprint(&cand.path, dur)?;
+                let rep = fp
+                    .frame_hashes
+                    .get(fp.frame_hashes.len() / 2)
+                    .copied()
+                    .unwrap_or(VisualHash { phash: 0, dhash: 0 });
+                (rep, Some(fp))
+            };
+
+            let (format_label, format_rank) = video_format_tier(&cand.path);
+
+            MediaItem {
+                id,
+                path: cand.path.clone(),
+                rel_path: rel_path.to_path_buf(),
+                parent_dir,
+                file_name,
+                stem,
+                kind: MediaKind::Video,
+                size_bytes: cand.size_bytes,
+                width,
+                height,
+                format_label,
+                format_rank,
+                blake3,
+                visual_hash,
+                video_meta,
+                video_fingerprint,
+                exif_datetime: creation_time,
+                mtime: cand.mtime,
+                has_exif: creation_time.is_some(),
+            }
+        }
     };
 
-    let mtime = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from);
+    let cache_entry = CachedEntry {
+        size_bytes: cand.size_bytes,
+        mtime_secs: cand.mtime_secs,
+        mtime_nanos: cand.mtime_nanos,
+        kind: item.kind,
+        width: item.width,
+        height: item.height,
+        format_label: item.format_label.clone(),
+        format_rank: item.format_rank,
+        blake3: item.blake3,
+        visual_hash: item.visual_hash,
+        video_fingerprint: item.video_fingerprint.clone(),
+        video_meta: item.video_meta.clone(),
+        exif_datetime: item.exif_datetime,
+        has_exif: item.has_exif,
+        has_visual_data: !exact_only,
+    };
 
+    Ok((item, cache_entry))
+}
+
+fn path_parts(path: &Path, rel_path: &Path) -> (String, String, PathBuf) {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -286,31 +487,8 @@ fn process_single_image(
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string();
-    let parent_dir = rel_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let (format_label, format_rank) = format_tier(path);
-
-    Ok(MediaItem {
-        id,
-        path: path.to_path_buf(),
-        rel_path: rel_path.to_path_buf(),
-        parent_dir,
-        file_name,
-        stem,
-        kind: MediaKind::Image,
-        size_bytes,
-        width,
-        height,
-        format_label,
-        format_rank,
-        blake3,
-        visual_hash,
-        exif_datetime: exif_info.datetime,
-        mtime,
-        has_exif: exif_info.has_exif,
-    })
+    let parent_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    (file_name, stem, parent_dir)
 }
 
 fn hash_file_blake3(path: &Path) -> Result<[u8; 32]> {

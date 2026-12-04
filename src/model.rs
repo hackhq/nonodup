@@ -3,16 +3,30 @@ use std::path::PathBuf;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Media type enum kept extensible for future video support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaKind {
     Image,
+    Video,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualHash {
     pub phash: u64,
     pub dhash: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoMetadata {
+    pub duration_secs: f64,
+    pub bitrate: u64,
+    pub fps: f64,
+    pub codec: String,
+    pub has_audio: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoFingerprint {
+    pub frame_hashes: Vec<VisualHash>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +45,8 @@ pub struct MediaItem {
     pub format_rank: u8,
     pub blake3: [u8; 32],
     pub visual_hash: VisualHash,
+    pub video_meta: Option<VideoMetadata>,
+    pub video_fingerprint: Option<VideoFingerprint>,
     pub exif_datetime: Option<NaiveDateTime>,
     pub mtime: Option<DateTime<Utc>>,
     pub has_exif: bool,
@@ -150,6 +166,7 @@ pub struct ScanResult {
     pub trash_dir: PathBuf,
     pub total_discovered: usize,
     pub total_processed: usize,
+    pub cache_hits: usize,
     pub warnings: Vec<ScanWarning>,
     pub groups: Vec<DuplicateGroup>,
     pub elapsed_secs: f64,
@@ -167,8 +184,8 @@ pub enum ScanPhase {
 impl ScanPhase {
     pub fn label(self) -> &'static str {
         match self {
-            ScanPhase::Discovering => "Phase 1/4: Discovering images",
-            ScanPhase::Hashing => "Phase 2/4: Hashing & EXIF",
+            ScanPhase::Discovering => "Phase 1/4: Discovering media",
+            ScanPhase::Hashing => "Phase 2/4: Hashing & metadata",
             ScanPhase::Clustering => "Phase 3/4: Visual clustering",
             ScanPhase::Scoring => "Phase 4/4: Series-first scoring",
             ScanPhase::Done => "Complete",
@@ -206,5 +223,23 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "0:00".to_string();
+    }
+    if secs < 60.0 {
+        return format!("{secs:.1}s");
+    }
+    let total = secs.round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem = total % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins:02}:{rem:02}")
     }
 }

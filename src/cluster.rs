@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::hasher::hamming_distance;
 use crate::model::{
-    Action, DuplicateGroup, GroupMember, MatchKind, MediaItem, ScoreBreakdown,
+    Action, DuplicateGroup, GroupMember, MatchKind, MediaItem, MediaKind, ScoreBreakdown,
 };
+use crate::video::video_fingerprint_distance;
 
 struct BkNode {
     rep_idx: usize,
@@ -122,6 +123,17 @@ fn aspect_ratio_compatible(a: &MediaItem, b: &MediaItem) -> bool {
     ratio <= 1.25
 }
 
+fn video_durations_compatible(a: &MediaItem, b: &MediaItem) -> bool {
+    match (&a.video_meta, &b.video_meta) {
+        (Some(va), Some(vb)) => {
+            let max_dur = va.duration_secs.max(vb.duration_secs);
+            let tolerance = (max_dur * 0.05).max(2.0);
+            (va.duration_secs - vb.duration_secs).abs() <= tolerance
+        }
+        _ => true,
+    }
+}
+
 pub fn cluster_duplicates(
     items: &[MediaItem],
     threshold: u32,
@@ -138,32 +150,36 @@ pub fn cluster_duplicates(
     }
 
     let mut dsu = DisjointSet::new(items.len());
-    let mut reps: Vec<usize> = Vec::with_capacity(exact_buckets.len());
+    let mut image_reps: Vec<usize> = Vec::new();
+    let mut video_reps: Vec<usize> = Vec::new();
 
     for bucket in exact_buckets.values() {
         let first = bucket[0];
         for &other in &bucket[1..] {
             dsu.union(first, other);
         }
-        reps.push(first);
-    }
-    reps.sort_unstable();
-
-    // 2. Visual matching across exact-bucket representatives using BK-Tree on pHash
-    //    guarded by aspect-ratio and dHash distance (skipped in --exact mode).
-    if !exact_only {
-        let mut bktree = BkTree::new();
-        for &rep in &reps {
-            bktree.insert(rep, items[rep].visual_hash.phash);
+        match items[first].kind {
+            MediaKind::Image => image_reps.push(first),
+            MediaKind::Video => video_reps.push(first),
         }
+    }
+    image_reps.sort_unstable();
+    video_reps.sort_unstable();
 
+    // 2. Visual matching across exact-bucket representatives using BK-Tree (skipped in --exact mode).
+    if !exact_only {
         let dhash_limit = threshold.saturating_mul(2).saturating_add(6);
-        let mut matches = Vec::new();
 
-        for &rep in &reps {
+        // 2a. Images
+        let mut img_tree = BkTree::new();
+        for &rep in &image_reps {
+            img_tree.insert(rep, items[rep].visual_hash.phash);
+        }
+        let mut matches = Vec::new();
+        for &rep in &image_reps {
             let item_a = &items[rep];
             matches.clear();
-            bktree.query(item_a.visual_hash.phash, threshold, &mut matches);
+            img_tree.query(item_a.visual_hash.phash, threshold, &mut matches);
 
             for &(other_rep, _phash_dist) in &matches {
                 if other_rep <= rep {
@@ -177,6 +193,41 @@ pub fn cluster_duplicates(
                     hamming_distance(item_a.visual_hash.dhash, item_b.visual_hash.dhash);
                 if dhash_dist <= dhash_limit {
                     dsu.union(rep, other_rep);
+                }
+            }
+        }
+
+        // 2b. Videos (pruned via middle-frame pHash, verified across multi-frame fingerprint + duration)
+        let mut vid_tree = BkTree::new();
+        for &rep in &video_reps {
+            vid_tree.insert(rep, items[rep].visual_hash.phash);
+        }
+        let vid_query_radius = threshold.saturating_add(6).min(64);
+        for &rep in &video_reps {
+            let item_a = &items[rep];
+            let Some(ref fp_a) = item_a.video_fingerprint else {
+                continue;
+            };
+            matches.clear();
+            vid_tree.query(item_a.visual_hash.phash, vid_query_radius, &mut matches);
+
+            for &(other_rep, _phash_dist) in &matches {
+                if other_rep <= rep {
+                    continue;
+                }
+                let item_b = &items[other_rep];
+                if !video_durations_compatible(item_a, item_b)
+                    || !aspect_ratio_compatible(item_a, item_b)
+                {
+                    continue;
+                }
+                let Some(ref fp_b) = item_b.video_fingerprint else {
+                    continue;
+                };
+                if let Some((avg_phash, avg_dhash)) = video_fingerprint_distance(fp_a, fp_b) {
+                    if avg_phash <= threshold && avg_dhash <= dhash_limit {
+                        dsu.union(rep, other_rep);
+                    }
                 }
             }
         }
@@ -204,10 +255,26 @@ pub fn cluster_duplicates(
         if !all_exact {
             for (i, &idx_a) in member_indices.iter().enumerate() {
                 for &idx_b in &member_indices[i + 1..] {
-                    let d = hamming_distance(
-                        items[idx_a].visual_hash.phash,
-                        items[idx_b].visual_hash.phash,
-                    );
+                    let d = match items[idx_a].kind {
+                        MediaKind::Image => hamming_distance(
+                            items[idx_a].visual_hash.phash,
+                            items[idx_b].visual_hash.phash,
+                        ),
+                        MediaKind::Video => {
+                            match (
+                                &items[idx_a].video_fingerprint,
+                                &items[idx_b].video_fingerprint,
+                            ) {
+                                (Some(fa), Some(fb)) => video_fingerprint_distance(fa, fb)
+                                    .map(|(p, _)| p)
+                                    .unwrap_or(0),
+                                _ => hamming_distance(
+                                    items[idx_a].visual_hash.phash,
+                                    items[idx_b].visual_hash.phash,
+                                ),
+                            }
+                        }
+                    };
                     if d > max_dist {
                         max_dist = d;
                     }

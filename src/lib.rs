@@ -1,5 +1,7 @@
+pub mod cache;
 pub mod cli;
 pub mod cluster;
+pub mod decode;
 pub mod exif;
 pub mod hasher;
 pub mod model;
@@ -7,3 +9,4 @@ pub mod scanner;
 pub mod series;
 pub mod trash;
 pub mod ui;
+pub mod video;

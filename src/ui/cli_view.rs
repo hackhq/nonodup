@@ -9,7 +9,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
 
 use crate::model::{
-    format_bytes, Action, MatchKind, ScanEvent, ScanPhase, ScanResult,
+    format_bytes, format_duration, Action, MatchKind, MediaKind, ScanEvent, ScanPhase, ScanResult,
 };
 use crate::scanner::{run_scan, ScanConfig};
 use crate::trash::move_to_trash;
@@ -63,9 +63,7 @@ pub fn run_cli_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
                 pb.set_message("Hashing & reading EXIF...");
                 hash_pb = Some(pb);
             }
-            ScanEvent::Hashed {
-                done, rel_path, ..
-            } => {
+            ScanEvent::Hashed { done, rel_path, .. } => {
                 if let Some(ref pb) = hash_pb {
                     pb.set_position(done as u64);
                     let short = truncate_left(&rel_path, 32);
@@ -135,9 +133,15 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
         );
     }
 
+    let cache_note = if result.cache_hits > 0 {
+        format!(" ({} cached)", result.cache_hits)
+    } else {
+        String::new()
+    };
+
     if result.groups.is_empty() {
         println!(
-            "  {} Scanned {} images in {:.2}s — no duplicate groups found!",
+            "  {} Scanned {} files{cache_note} in {:.2}s — no duplicate groups found!",
             "✓".green().bold(),
             result.total_processed,
             result.elapsed_secs
@@ -153,13 +157,17 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
     let total_reclaimable: u64 = result.groups.iter().map(|g| g.reclaimable_bytes()).sum();
 
     println!(
-        "  Found {} duplicate groups · {} files to move ({}) in {:.2}s",
+        "  Found {} duplicate groups ({} scanned{cache_note}) · {} files to move ({}) in {:.2}s",
         result.groups.len().to_string().bold().purple(),
+        result.total_processed,
         total_trash_files.to_string().bold().yellow(),
         format_bytes(total_reclaimable).bold().green(),
         result.elapsed_secs
     );
-    println!("  Trash destination: {}", result.trash_dir.display().magenta());
+    println!(
+        "  Trash destination: {}",
+        result.trash_dir.display().magenta()
+    );
     println!(
         "{}",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".dimmed()
@@ -169,7 +177,10 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
         let match_label = match group.match_kind {
             MatchKind::Exact => "Exact match 100%".to_string(),
             MatchKind::Visual { max_distance } => {
-                format!("Visual match {}% (pHash Δ≤{max_distance})", group.similarity_pct)
+                format!(
+                    "Visual match {}% (pHash Δ≤{max_distance})",
+                    group.similarity_pct
+                )
             }
         };
         println!(
@@ -183,17 +194,30 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
                 Action::Keep => "[KEEP]".green().bold().to_string(),
                 Action::Trash => "[MOVE]".red().bold().to_string(),
             };
+            let kind_tag = match member.item.kind {
+                MediaKind::Image => "IMG",
+                MediaKind::Video => "VID",
+            };
+            let extra = match (&member.item.kind, &member.item.video_meta) {
+                (MediaKind::Video, Some(vm)) => format!(
+                    " · {} · {}",
+                    format_duration(vm.duration_secs),
+                    vm.codec.to_ascii_uppercase()
+                ),
+                _ => String::new(),
+            };
             let reasons = if member.score.reasons.is_empty() {
                 String::new()
             } else {
                 format!(" · {}", member.score.reasons.join(", "))
             };
             println!(
-                "  {tag}  {:<38} {}×{} · {} · score {}{}",
-                truncate_left(&member.item.rel_path.to_string_lossy(), 38),
+                "  {tag} [{kind_tag}] {:<34} {}×{} · {}{} · score {}{}",
+                truncate_left(&member.item.rel_path.to_string_lossy(), 34),
                 member.item.width,
                 member.item.height,
                 format_bytes(member.item.size_bytes),
+                extra,
                 member.score.total.to_string().bold(),
                 reasons.dimmed()
             );
@@ -231,7 +255,12 @@ fn print_scan_summary(result: &ScanResult, dry_run: bool, auto_yes: bool) -> Res
         return Ok(());
     }
 
-    let report = move_to_trash(&result.groups, &result.source_root, &result.trash_dir, false)?;
+    let report = move_to_trash(
+        &result.groups,
+        &result.source_root,
+        &result.trash_dir,
+        false,
+    )?;
     println!(
         "\n{} Moved {} files ({}) to {}",
         "✓".green().bold(),

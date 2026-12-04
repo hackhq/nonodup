@@ -1,13 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use image::ImageReader;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::crossterm::execute;
@@ -26,13 +26,16 @@ use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::StatefulImage;
 
-use crate::exif::{apply_exif_orientation, read_exif_info};
+use crate::decode::decode_image_oriented;
+use crate::exif::read_exif_info;
 use crate::model::{
-    format_bytes, Action, DuplicateGroup, MatchKind, ScanEvent, ScanPhase, ScanResult,
+    format_bytes, format_duration, Action, DuplicateGroup, MatchKind, MediaItem, MediaKind,
+    ScanEvent, ScanPhase, ScanResult,
 };
 use crate::scanner::{run_scan, ScanConfig};
 use crate::trash::{move_to_trash, MoveReport};
 use crate::ui::cli_view;
+use crate::video::extract_video_preview;
 
 mod theme {
     use ratatui::style::Color;
@@ -112,7 +115,10 @@ struct App {
     recent_files: VecDeque<(String, bool)>,
     result: Option<ScanResult>,
     groups: Vec<DuplicateGroup>,
-    selected_group: usize,
+    filtered_indices: Vec<usize>,
+    filter_query: String,
+    filter_editing: bool,
+    selected_filtered: usize,
     selected_member: usize,
     group_list_state: ListState,
     picker: Picker,
@@ -142,7 +148,10 @@ impl App {
             recent_files: VecDeque::with_capacity(300),
             result: None,
             groups: Vec::new(),
-            selected_group: 0,
+            filtered_indices: Vec::new(),
+            filter_query: String::new(),
+            filter_editing: false,
+            selected_filtered: 0,
             selected_member: 0,
             group_list_state,
             picker,
@@ -179,52 +188,136 @@ impl App {
         self.groups.iter().map(|g| g.reclaimable_bytes()).sum()
     }
 
+    fn selected_group_idx(&self) -> Option<usize> {
+        self.filtered_indices.get(self.selected_filtered).copied()
+    }
+
     fn current_group(&self) -> Option<&DuplicateGroup> {
-        self.groups.get(self.selected_group)
+        self.selected_group_idx()
+            .and_then(|idx| self.groups.get(idx))
     }
 
     fn current_group_mut(&mut self) -> Option<&mut DuplicateGroup> {
-        self.groups.get_mut(self.selected_group)
+        self.selected_group_idx()
+            .and_then(|idx| self.groups.get_mut(idx))
     }
 
-    fn ensure_preview_loaded(&mut self, path: &PathBuf) {
-        if self.image_cache.contains_key(path) {
+    fn rebuild_filter(&mut self) {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        self.filtered_indices = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                if q.is_empty() {
+                    return true;
+                }
+                g.members.iter().any(|m| {
+                    let path_match = m
+                        .item
+                        .rel_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&q);
+                    let reason_match = m
+                        .score
+                        .reasons
+                        .iter()
+                        .any(|r| r.to_ascii_lowercase().contains(&q));
+                    let kind_match = match m.item.kind {
+                        MediaKind::Image => "image img".contains(&q),
+                        MediaKind::Video => "video vid".contains(&q),
+                    };
+                    path_match || reason_match || kind_match
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if self.filtered_indices.is_empty() {
+            self.selected_filtered = 0;
+            self.group_list_state.select(None);
+        } else {
+            if self.selected_filtered >= self.filtered_indices.len() {
+                self.selected_filtered = 0;
+            }
+            self.group_list_state.select(Some(self.selected_filtered));
+        }
+        self.selected_member =
+            usize::from(self.current_group().is_some_and(|g| g.members.len() > 1));
+    }
+
+    fn ensure_preview_loaded(&mut self, item: &MediaItem) {
+        if self.image_cache.contains_key(&item.path) {
             return;
         }
         // Keep cache bounded so browsing large sets stays light on RAM.
         if self.image_cache.len() > 24 {
             self.image_cache.clear();
         }
-        let loaded = load_preview_protocol(&self.picker, path);
-        self.image_cache.insert(path.clone(), loaded);
+        let loaded = load_preview_protocol(&self.picker, item);
+        self.image_cache.insert(item.path.clone(), loaded);
     }
 
     fn preload_selected_previews(&mut self) {
-        let mut paths = Vec::new();
+        let mut items = Vec::new();
         if let Some(group) = self.current_group() {
             if let Some(keep_idx) = group.primary_keep_index() {
-                paths.push(group.members[keep_idx].item.path.clone());
+                items.push(group.members[keep_idx].item.clone());
             }
             if let Some(sel) = group.members.get(self.selected_member) {
-                paths.push(sel.item.path.clone());
+                items.push(sel.item.clone());
             }
         }
-        for p in paths {
-            self.ensure_preview_loaded(&p);
+        for item in &items {
+            self.ensure_preview_loaded(item);
         }
     }
 }
 
-fn load_preview_protocol(picker: &Picker, path: &PathBuf) -> Result<StatefulProtocol, String> {
-    let exif = read_exif_info(path);
-    let dyn_img = ImageReader::open(path)
-        .map_err(|e| format!("Open failed: {e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("Format error: {e}"))?
-        .decode()
-        .map_err(|e| format!("Decode failed: {e}"))?;
-    let oriented = apply_exif_orientation(dyn_img, exif.orientation);
+fn load_preview_protocol(picker: &Picker, item: &MediaItem) -> Result<StatefulProtocol, String> {
+    let oriented = match item.kind {
+        MediaKind::Image => {
+            let exif = read_exif_info(&item.path);
+            decode_image_oriented(&item.path, exif.orientation).map_err(|e| e.to_string())?
+        }
+        MediaKind::Video => {
+            let dur = item
+                .video_meta
+                .as_ref()
+                .map(|v| v.duration_secs)
+                .unwrap_or(0.0);
+            extract_video_preview(&item.path, dur).map_err(|e| e.to_string())?
+        }
+    };
     Ok(picker.new_resize_protocol(oriented))
+}
+
+fn open_externally(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg("start").arg("").arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 pub fn run_tui_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result<()> {
@@ -291,13 +384,10 @@ pub fn run_tui_mode(config: ScanConfig, dry_run: bool, auto_yes: bool) -> Result
                     app.groups = res.groups.clone();
                     app.result = Some(res);
                     app.screen = Screen::Review;
-                    app.selected_group = 0;
-                    app.selected_member = usize::from(
-                        app.groups
-                            .first()
-                            .is_some_and(|g| g.members.len() > 1),
-                    );
-                    app.group_list_state.select(Some(0));
+                    app.filter_query.clear();
+                    app.filter_editing = false;
+                    app.selected_filtered = 0;
+                    app.rebuild_filter();
                     app.preload_selected_previews();
                 }
                 ScanEvent::Failed(msg) => {
@@ -338,28 +428,66 @@ fn handle_key(app: &mut App, code: KeyCode, cancel: &Arc<AtomicBool>) -> Result<
                 app.should_quit = true;
             }
         }
+        Screen::Review if app.filter_editing => match code {
+            KeyCode::Esc => {
+                app.filter_query.clear();
+                app.filter_editing = false;
+                app.rebuild_filter();
+                app.preload_selected_previews();
+                app.status_notice = None;
+            }
+            KeyCode::Enter => {
+                app.filter_editing = false;
+                app.preload_selected_previews();
+            }
+            KeyCode::Backspace => {
+                app.filter_query.pop();
+                app.rebuild_filter();
+                app.preload_selected_previews();
+            }
+            KeyCode::Char(c) => {
+                app.filter_query.push(c);
+                app.rebuild_filter();
+                app.preload_selected_previews();
+            }
+            _ => {}
+        },
         Screen::Review => match code {
-            KeyCode::Char('q') | KeyCode::Esc => {
+            KeyCode::Char('q') => {
                 app.should_quit = true;
             }
+            KeyCode::Esc => {
+                if !app.filter_query.is_empty() {
+                    app.filter_query.clear();
+                    app.rebuild_filter();
+                    app.preload_selected_previews();
+                    app.status_notice = Some("Cleared filter".to_string());
+                } else {
+                    app.should_quit = true;
+                }
+            }
+            KeyCode::Char('/') => {
+                app.filter_editing = true;
+                app.status_notice = None;
+            }
             KeyCode::Down | KeyCode::Char('j') => {
-                if !app.groups.is_empty() && app.selected_group + 1 < app.groups.len() {
-                    app.selected_group += 1;
-                    app.group_list_state.select(Some(app.selected_group));
-                    app.selected_member = usize::from(
-                        app.current_group().is_some_and(|g| g.members.len() > 1),
-                    );
+                if !app.filtered_indices.is_empty()
+                    && app.selected_filtered + 1 < app.filtered_indices.len()
+                {
+                    app.selected_filtered += 1;
+                    app.group_list_state.select(Some(app.selected_filtered));
+                    app.selected_member =
+                        usize::from(app.current_group().is_some_and(|g| g.members.len() > 1));
                     app.status_notice = None;
                     app.preload_selected_previews();
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if app.selected_group > 0 {
-                    app.selected_group -= 1;
-                    app.group_list_state.select(Some(app.selected_group));
-                    app.selected_member = usize::from(
-                        app.current_group().is_some_and(|g| g.members.len() > 1),
-                    );
+                if app.selected_filtered > 0 {
+                    app.selected_filtered -= 1;
+                    app.group_list_state.select(Some(app.selected_filtered));
+                    app.selected_member =
+                        usize::from(app.current_group().is_some_and(|g| g.members.len() > 1));
                     app.status_notice = None;
                     app.preload_selected_previews();
                 }
@@ -381,6 +509,22 @@ fn handle_key(app: &mut App, code: KeyCode, cancel: &Arc<AtomicBool>) -> Result<
                             app.selected_member - 1
                         };
                         app.preload_selected_previews();
+                    }
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(sel) = app
+                    .current_group()
+                    .and_then(|g| g.members.get(app.selected_member))
+                    .map(|m| m.item.path.clone())
+                {
+                    match open_externally(&sel) {
+                        Ok(()) => {
+                            app.status_notice = Some(format!("Opened {}", sel.display()));
+                        }
+                        Err(err) => {
+                            app.status_notice = Some(format!("Open failed: {err}"));
+                        }
                     }
                 }
             }
@@ -428,12 +572,8 @@ fn handle_key(app: &mut App, code: KeyCode, cancel: &Arc<AtomicBool>) -> Result<
         Screen::ConfirmModal => match code {
             KeyCode::Char('y') | KeyCode::Enter => {
                 if let Some(ref res) = app.result {
-                    let report = move_to_trash(
-                        &app.groups,
-                        &res.source_root,
-                        &res.trash_dir,
-                        false,
-                    )?;
+                    let report =
+                        move_to_trash(&app.groups, &res.source_root, &res.trash_dir, false)?;
                     app.screen = Screen::Done(report);
                 }
             }
@@ -477,7 +617,11 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
         .margin(1)
         .split(area);
 
-    let exact_badge = if app.config.exact_only { " [EXACT]" } else { "" };
+    let exact_badge = if app.config.exact_only {
+        " [EXACT]"
+    } else {
+        ""
+    };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             " nonodup ",
@@ -506,12 +650,13 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
         0.0
     };
     let elapsed = app.started_at.elapsed().as_secs();
-    let eta_str = if app.hashed_done > 0 && app.discovered > app.hashed_done && app.current_speed > 0 {
-        let rem = (app.discovered - app.hashed_done) as u64 / app.current_speed.max(1);
-        format!("{:02}:{:02}", rem / 60, rem % 60)
-    } else {
-        "--:--".to_string()
-    };
+    let eta_str =
+        if app.hashed_done > 0 && app.discovered > app.hashed_done && app.current_speed > 0 {
+            let rem = (app.discovered - app.hashed_done) as u64 / app.current_speed.max(1);
+            format!("{:02}:{:02}", rem / 60, rem % 60)
+        } else {
+            "--:--".to_string()
+        };
 
     let gauge = Gauge::default()
         .block(themed_block(format!(" {} ", app.phase.label())))
@@ -528,7 +673,9 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
                 elapsed % 60,
                 eta_str
             ),
-            Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
         ));
     f.render_widget(gauge, chunks[1]);
 
@@ -537,7 +684,7 @@ fn draw_scanning(f: &mut Frame<'_>, app: &App) {
     let spark_data: Vec<u64> = app.speed_history.iter().skip(spark_skip).copied().collect();
     let sparkline = Sparkline::default()
         .block(themed_block(format!(
-            " Throughput (img/s) · Peak: {} · Warnings: {} ",
+            " Throughput (img+vid/s) · Peak: {} · Warnings: {} ",
             app.peak_speed, app.error_count
         )))
         .data(&spark_data)
@@ -596,9 +743,19 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
 
     let result = app.result.as_ref();
     let processed = result.map(|r| r.total_processed).unwrap_or(0);
+    let cache_hits = result.map(|r| r.cache_hits).unwrap_or(0);
     let elapsed = result.map(|r| r.elapsed_secs).unwrap_or(0.0);
     let dry_badge = if app.dry_run { " [DRY-RUN]" } else { "" };
-    let exact_badge = if app.config.exact_only { " [EXACT]" } else { "" };
+    let exact_badge = if app.config.exact_only {
+        " [EXACT]"
+    } else {
+        ""
+    };
+    let cache_note = if cache_hits > 0 {
+        format!(" ({cache_hits} cached)")
+    } else {
+        String::new()
+    };
 
     let top = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -610,7 +767,7 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
         ),
         Span::styled(
             format!(
-                "  {processed} images ({elapsed:.2}s)  ·  Groups: {}  ·  Move: {} files ({})  ·  Trash: ",
+                "  {processed} items{cache_note} ({elapsed:.2}s)  ·  Groups: {}  ·  Move: {} files ({})  ·  Trash: ",
                 app.groups.len(),
                 app.total_trash_files(),
                 format_bytes(app.total_reclaimable_bytes()),
@@ -626,12 +783,10 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
     f.render_widget(top, outer[0]);
 
     if app.groups.is_empty() {
-        let empty = Paragraph::new(
-            "\nNo duplicate groups found!\n\nPress [q] to exit.",
-        )
-        .style(Style::default().fg(theme::TEXT))
-        .alignment(Alignment::Center)
-        .block(themed_block(" Clean "));
+        let empty = Paragraph::new("\nNo duplicate groups found!\n\nPress [q] to exit.")
+            .style(Style::default().fg(theme::TEXT))
+            .alignment(Alignment::Center)
+            .block(themed_block(" Clean "));
         f.render_widget(empty, outer[1]);
     } else {
         let body = Layout::default()
@@ -640,18 +795,21 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
             .split(outer[1]);
 
         let list_items: Vec<ListItem> = app
-            .groups
+            .filtered_indices
             .iter()
+            .filter_map(|&idx| app.groups.get(idx))
             .map(|g| {
-                let first_name = g
-                    .members
-                    .first()
-                    .map(|m| m.item.file_name.as_str())
-                    .unwrap_or("-");
+                let first = g.members.first();
+                let first_name = first.map(|m| m.item.file_name.as_str()).unwrap_or("-");
+                let kind_badge = match first.map(|m| m.item.kind) {
+                    Some(MediaKind::Video) => "VID ",
+                    _ => "",
+                };
                 let label = format!(
-                    "#{} {} ({}f · {}% · -{})",
+                    "#{} {}{} ({}f · {}% · -{})",
                     g.id,
-                    truncate_end(first_name, 14),
+                    kind_badge,
+                    truncate_end(first_name, 12),
                     g.members.len(),
                     g.similarity_pct,
                     format_bytes(g.reclaimable_bytes())
@@ -660,8 +818,44 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
             })
             .collect();
 
+        let list_title = if app.filter_query.is_empty() {
+            format!(" Groups ({}) ", app.groups.len())
+        } else {
+            format!(
+                " Groups ({}/{}) [/{}] ",
+                app.filtered_indices.len(),
+                app.groups.len(),
+                app.filter_query
+            )
+        };
+
+        let left_area = if app.filter_editing {
+            let left_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .split(body[0]);
+            let filter_input = Paragraph::new(format!("/{}", app.filter_query))
+                .style(Style::default().fg(theme::TEXT))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(theme::ACCENT_ORCHID))
+                        .title_style(
+                            Style::default()
+                                .fg(theme::ACCENT_ORCHID)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                        .title(" Filter (Enter apply · Esc clear) "),
+                );
+            f.render_widget(filter_input, left_chunks[0]);
+            left_chunks[1]
+        } else {
+            body[0]
+        };
+
         let group_list = List::new(list_items)
-            .block(themed_block(format!(" Groups ({}) ", app.groups.len())))
+            .block(themed_block(list_title))
             .highlight_style(
                 Style::default()
                     .bg(theme::PRIMARY)
@@ -669,21 +863,40 @@ fn draw_review(f: &mut Frame<'_>, app: &mut App) {
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("▶ ");
-        f.render_stateful_widget(group_list, body[0], &mut app.group_list_state);
+        f.render_stateful_widget(group_list, left_area, &mut app.group_list_state);
 
-        let right = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(body[1]);
+        if app.current_group().is_some() {
+            let right = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(52),
+                    Constraint::Min(6),
+                    Constraint::Length(3),
+                ])
+                .split(body[1]);
 
-        draw_preview_pair(f, app, right[0]);
-        draw_member_table(f, app, right[1]);
+            draw_preview_pair(f, app, right[0]);
+            draw_member_table(f, app, right[1]);
+            draw_score_breakdown(f, app, right[2]);
+        } else {
+            let no_match = Paragraph::new(format!(
+                "\nNo groups match filter \"{}\"\n\nPress [Esc] to clear filter.",
+                app.filter_query
+            ))
+            .style(Style::default().fg(theme::TEXT_MUTED))
+            .alignment(Alignment::Center)
+            .block(themed_block(" Filtered "));
+            f.render_widget(no_match, body[1]);
+        }
     }
 
-    let notice = app
-        .status_notice
-        .as_deref()
-        .unwrap_or("[↑/↓] Group  [←/→] File  [Space] Toggle Keep/Trash  [a] Auto  [s] Keep All  [Enter] Move to Trash  [q] Quit");
+    let notice = if app.filter_editing {
+        "Type to filter by path, reason, or image/video  ·  [Backspace] Delete  ·  [Enter] Apply  ·  [Esc] Clear"
+    } else {
+        app.status_notice.as_deref().unwrap_or(
+            "[↑/↓] Group  [←/→] File  [Space] Toggle  [o] Open  [/] Filter  [a] Auto  [s] Keep All  [Enter] Move  [q] Quit",
+        )
+    };
     let footer = Paragraph::new(format!(" {notice}"))
         .style(Style::default().fg(theme::TEXT_MUTED))
         .wrap(Wrap { trim: true });
@@ -697,11 +910,13 @@ fn draw_preview_pair(f: &mut Frame<'_>, app: &mut App, area: Rect) {
         .split(area);
 
     let (keep_info, sel_info) = {
-        let Some(group) = app.groups.get(app.selected_group) else {
+        let Some(group) = app.current_group() else {
             return;
         };
         let keep_idx = group.primary_keep_index().unwrap_or(0);
-        let sel_idx = app.selected_member.min(group.members.len().saturating_sub(1));
+        let sel_idx = app
+            .selected_member
+            .min(group.members.len().saturating_sub(1));
 
         let k = &group.members[keep_idx];
         let s = &group.members[sel_idx];
@@ -739,8 +954,22 @@ fn draw_preview_pair(f: &mut Frame<'_>, app: &mut App, area: Rect) {
         )
     };
 
-    render_cached_image(f, &mut app.image_cache, panes[0], &keep_info.0, &keep_info.1, keep_info.2);
-    render_cached_image(f, &mut app.image_cache, panes[1], &sel_info.0, &sel_info.1, sel_info.2);
+    render_cached_image(
+        f,
+        &mut app.image_cache,
+        panes[0],
+        &keep_info.0,
+        &keep_info.1,
+        keep_info.2,
+    );
+    render_cached_image(
+        f,
+        &mut app.image_cache,
+        panes[1],
+        &sel_info.0,
+        &sel_info.1,
+        sel_info.2,
+    );
 }
 
 fn render_cached_image(
@@ -755,7 +984,11 @@ fn render_cached_image(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .title_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD))
+        .title_style(
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        )
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -771,15 +1004,15 @@ fn render_cached_image(
             f.render_widget(msg, inner);
         }
         None => {
-            let msg = Paragraph::new("Loading preview...")
-                .style(Style::default().fg(theme::TEXT_MUTED));
+            let msg =
+                Paragraph::new("Loading preview...").style(Style::default().fg(theme::TEXT_MUTED));
             f.render_widget(msg, inner);
         }
     }
 }
 
 fn draw_member_table(f: &mut Frame<'_>, app: &App, area: Rect) {
-    let Some(group) = app.groups.get(app.selected_group) else {
+    let Some(group) = app.current_group() else {
         return;
     };
 
@@ -815,8 +1048,14 @@ fn draw_member_table(f: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(theme::TEXT)
             };
 
+            let kind_badge = match m.item.kind {
+                MediaKind::Image => "IMG",
+                MediaKind::Video => "VID",
+            };
+
             Row::new(vec![
                 action_cell,
+                Cell::from(kind_badge).style(Style::default().fg(theme::ACCENT_ORCHID)),
                 Cell::from(format!("{}", m.score.total)),
                 Cell::from(m.item.rel_path.to_string_lossy().to_string()),
                 Cell::from(format!("{}×{}", m.item.width, m.item.height)),
@@ -830,25 +1069,85 @@ fn draw_member_table(f: &mut Frame<'_>, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(7),
             Constraint::Length(6),
-            Constraint::Percentage(30),
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Percentage(28),
             Constraint::Length(11),
             Constraint::Length(10),
-            Constraint::Percentage(40),
+            Constraint::Percentage(38),
         ],
     )
     .header(
-        Row::new(vec!["Action", "Score", "Path", "Dim", "Size", "Series & Quality Reasons"])
-            .style(
-                Style::default()
-                    .fg(theme::PRIMARY_LIGHT)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        Row::new(vec![
+            "Action",
+            "Type",
+            "Score",
+            "Path",
+            "Dim",
+            "Size",
+            "Series & Quality Reasons",
+        ])
+        .style(
+            Style::default()
+                .fg(theme::PRIMARY_LIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
     )
-    .block(themed_block(format!(" Group #{} · {match_label} ", group.id)));
+    .block(themed_block(format!(
+        " Group #{} · {match_label} ",
+        group.id
+    )));
 
     f.render_widget(table, area);
+}
+
+fn draw_score_breakdown(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let Some(group) = app.current_group() else {
+        return;
+    };
+    let sel_idx = app
+        .selected_member
+        .min(group.members.len().saturating_sub(1));
+    let Some(m) = group.members.get(sel_idx) else {
+        return;
+    };
+
+    let s = &m.score;
+    let video_extra = match (&m.item.kind, &m.item.video_meta) {
+        (MediaKind::Video, Some(vm)) => {
+            let mbps = vm.bitrate as f64 / 1_000_000.0;
+            format!(
+                "  ·  {}  ·  {}  ·  {:.0}fps  ·  {:.1} Mbps",
+                format_duration(vm.duration_secs),
+                vm.codec.to_ascii_uppercase(),
+                vm.fps,
+                mbps
+            )
+        }
+        _ => format!("  ·  {}", m.item.format_label),
+    };
+
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" Score {} ", s.total),
+            Style::default()
+                .fg(theme::TEXT)
+                .bg(theme::SURFACE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                " = Series {:+} · Time {:+} · Quality {:+} · Penalty {:+} · Tie {:+}",
+                s.series_score, s.temporal_score, s.quality_score, s.penalty, s.tiebreaker
+            ),
+            Style::default().fg(theme::PRIMARY_LIGHT),
+        ),
+        Span::styled(video_extra, Style::default().fg(theme::TEXT_MUTED)),
+    ]);
+
+    let bar = Paragraph::new(line).block(themed_block(" Selected Breakdown "));
+    f.render_widget(bar, area);
 }
 
 fn draw_confirm_modal(f: &mut Frame<'_>, app: &App) {
@@ -870,7 +1169,11 @@ fn draw_confirm_modal(f: &mut Frame<'_>, app: &App) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme::WARN))
-                .title_style(Style::default().fg(theme::WARN).add_modifier(Modifier::BOLD))
+                .title_style(
+                    Style::default()
+                        .fg(theme::WARN)
+                        .add_modifier(Modifier::BOLD),
+                )
                 .title(" Confirm Move to Trash "),
         );
     f.render_widget(modal, area);
@@ -899,7 +1202,11 @@ fn draw_done(f: &mut Frame<'_>, report: MoveReport) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme::KEEP))
-                .title_style(Style::default().fg(theme::KEEP).add_modifier(Modifier::BOLD))
+                .title_style(
+                    Style::default()
+                        .fg(theme::KEEP)
+                        .add_modifier(Modifier::BOLD),
+                )
                 .title(" Move Complete "),
         );
     f.render_widget(panel, area);
